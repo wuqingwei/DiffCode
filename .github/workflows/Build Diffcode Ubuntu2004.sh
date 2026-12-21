@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build ihou/DiffCode natively on Ubuntu 20.04 (glibc 2.31)
-REPO_URL="https://github.com/ihou/DiffCode.git"
+# Build wuqingwei/DiffCode natively on Ubuntu 20.04 (glibc 2.31)
+REPO_URL="https://github.com/wuqingwei/DiffCode.git"
 WORK_DIR="${WORK_DIR:-$PWD/DiffCode-build}"
 OUT_DIR="${OUT_DIR:-$PWD}"
 
