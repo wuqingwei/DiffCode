@@ -1,5 +1,5 @@
 ﻿; The Windows installer, built with Inno Setup 6 by .github/workflows/windows.yml:
-;   ISCC /DAppVersion=0.49.0 /DAppBuild=106 windows\installer\DiffCode.iss
+;   ISCC /DAppVersion=0.57.0 /DAppBuild=118 windows\installer\DiffCode.iss
 ; after, in windows\, `cargo build -p diffcode --release` and `python installer\notices.py target\THIRD-PARTY-NOTICES.txt`.
 ;
 ; It installs for the current user (no administrator prompt) into %LOCALAPPDATA%\Programs\DiffCode, with a Start
@@ -25,6 +25,7 @@ AppName=DiffCode
 AppVersion={#AppVersion}
 AppVerName=DiffCode {#AppVersion}
 AppPublisher=DiffCode
+AppCopyright=Copyright (C) DiffCode. GPL-3.0, https://github.com/ihou/DiffCode
 AppPublisherURL=https://ihou.github.io/DiffCode/
 AppSupportURL=https://github.com/ihou/DiffCode/issues
 AppUpdatesURL=https://github.com/ihou/DiffCode/releases

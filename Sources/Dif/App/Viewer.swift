@@ -46,10 +46,13 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var onDocumentChanged: (() -> Void)?
 
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// Asks again for a file that could not be read, and how often that was in vain (#172).
+    @ObservationIgnored private var unreadTask: Task<Void, Never>?
+    @ObservationIgnored private var unreadTries = 0
     @ObservationIgnored private var pendingLine: Int?
     @ObservationIgnored private var landOnLastHunk = false
     @ObservationIgnored var detachedFromFocus = false
-    @ObservationIgnored private var armed: (delta: Int, at: Date)?
+    @ObservationIgnored var armed: (delta: Int, at: Date)?
     @ObservationIgnored var signature: String?
     @ObservationIgnored private var magnification: CGFloat = 0
 
@@ -118,6 +121,12 @@ final class ViewerModel: CodeCanvasDelegate {
     /// Export as HTML or PDF was picked on the Markdown page (#42).
     @ObservationIgnored var onExportMarkdown: ((MarkdownExportFormat) -> Void)?
 
+    // Two texts compared with each other, and no file (see ViewerTexts.swift).
+    @ObservationIgnored var texts: Texts?
+    /// What the sides are called, and whether anything is written in either: what the window's header shows of them.
+    var textTitles = ["", ""]
+    var hasTexts = false
+
     // Tabs (#120).
     /// The text on screen was typed in.
     @ObservationIgnored var onEdit: (() -> Void)?
@@ -126,7 +135,8 @@ final class ViewerModel: CodeCanvasDelegate {
     /// Where the next document goes back to, rather than its first change: a tab coming back.
     @ObservationIgnored private var pendingOrigin: CGPoint?
 
-    var canvasMode: CodeCanvasView.Mode { settings.unified ? .unified : .sideBySide }
+    /// Two texts (#135) are always side by side: that is where they are typed.
+    var canvasMode: CodeCanvasView.Mode { settings.unified && texts == nil ? .unified : .sideBySide }
 
     var isTextDocument: Bool {
         if let doc = document, case .text = doc.content { return true }
@@ -140,7 +150,7 @@ final class ViewerModel: CodeCanvasDelegate {
     /// Not a file in conflict: its conflicts have buttons of their own, which take a whole conflict at a time.
     var canRevertHunks: Bool {
         guard let request, let doc = document, !isLoading, request.isAgainstHead, case .text = doc.content,
-              !doc.isPlainFile, !doc.hunks.isEmpty else { return false }
+              !doc.isPlainFile, !doc.isSubmodule, !doc.hunks.isEmpty, !showsConflicts else { return false }
         return request.kind == .modified || request.kind == .renamed
     }
 
@@ -158,7 +168,7 @@ final class ViewerModel: CodeCanvasDelegate {
         guard let request, request.kind != .deleted, !isStandalone, canRunFiles?(request.root) == true else { return nil }
         switch request.source {
         case .worktree, .file: return request.path
-        case .staged, .commit, .revision: return nil
+        case .staged, .commit, .revision, .folders: return nil
         }
     }
 
@@ -186,6 +196,7 @@ final class ViewerModel: CodeCanvasDelegate {
         container.show(document, mode: canvasMode, preserveScroll: false)
         container.canvas.showsRevertButtons = canRevertHunks
         container.canvas.editor = editor
+        editTexts(in: container.canvas)
         if let doc = document { position(doc) }
         observeFocusChanges()
     }
@@ -196,6 +207,8 @@ final class ViewerModel: CodeCanvasDelegate {
     /// was scrolled to when it was left (a tab coming back).
     func open(_ request: DiffRequest, line: Int? = nil, preserveScroll: Bool = false, origin: CGPoint? = nil) {
         if request == self.request {
+            // It could not be read (#172): asked for again, it is read again.
+            if isUnread { return load(request, line: line, preserveScroll: preserveScroll) }
             if let line, document != nil, !isLoading { reveal(line: line) } else if line != nil { pendingLine = line }
             return
         }
@@ -226,6 +239,9 @@ final class ViewerModel: CodeCanvasDelegate {
         isStandalone = true
     }
 
+    /// What was asked for could not be read (#172), and says so in the place of the file.
+    private var isUnread: Bool { !isLoading && document?.isUnread == true }
+
     func reload() {
         guard let request else { return }
         load(request, line: nil, preserveScroll: true)
@@ -238,8 +254,10 @@ final class ViewerModel: CodeCanvasDelegate {
     /// that ⌘Z takes back.
     func reloadIfStale(base: String?) {
         guard let request, !isLoading else { return }
+        if isUnread { return load(request, line: nil, preserveScroll: false) }
         if case .commit = request.source { return }
         if case .revision = request.source { return }
+        if document?.isSubmodule == true { return reloadSubmodule(request) }
         let current = Self.signature(for: request, base: base)
         guard current != signature else { return }
         guard let editor, document === editor.document else { reload(); return }
@@ -256,6 +274,17 @@ final class ViewerModel: CodeCanvasDelegate {
             guard let self, self.editor === editor, self.request == request, !self.isLoading,
                   editor.remoteWritesSent == sent, self.remoteWritesOnTheirWay.isEmpty else { return }
             self.compareWithFile(data, editor: editor, current: current, baseMoved: baseMoved)
+        }
+    }
+
+    /// The commit a submodule is at (#170) shows in no date or size: git is asked again. What is on screen stays, with
+    /// what is selected in it, while the answer is the same.
+    private func reloadSubmodule(_ request: DiffRequest) {
+        Task { @MainActor [weak self] in
+            let fresh = await DiffLoader.load(request)
+            guard let self, self.request == request, !self.isLoading, let shown = self.document, shown.isSubmodule, !fresh.isUnread,
+                  !fresh.isSubmodule || fresh.left.lines != shown.left.lines || fresh.right.lines != shown.right.lines else { return }
+            self.reload()
         }
     }
 
@@ -289,6 +318,7 @@ final class ViewerModel: CodeCanvasDelegate {
         saveEdits()
         isStandalone = false
         loadTask?.cancel()
+        unreadTask?.cancel()
         blameTask?.cancel()
         annotationHover = nil
         request = nil
@@ -310,23 +340,59 @@ final class ViewerModel: CodeCanvasDelegate {
 
     func setBaseStamp(_ stamp: String?) { baseStamp = stamp }
 
+    /// A merge, rebase, cherry-pick or revert is going on in the project on screen.
+    private(set) var isMerging = false
+
+    func setMerging(_ merging: Bool) {
+        guard isMerging != merging else { return }
+        isMerging = merging
+        if !isLoading { refreshConflicts() }
+    }
+
     private func load(_ request: DiffRequest, line: Int?, preserveScroll: Bool) {
         // Leaving the text, or reading it again: what was typed goes to the file first.
         saveEdits()
         if let leaving = self.request, leaving != request, document != nil, !isLoading, let container {
             onLeave?(leaving, container.scrollOrigin)
         }
+        let showsIt = !isLoading && self.request == request && document?.isUnread == false
+        if self.request != request { unreadTries = 0 }
+        unreadTask?.cancel()
         self.request = request
         pendingLine = line
         loadTask?.cancel()
         isLoading = true
         let stamp = baseStamp
+        // Taken before the file is read: a tool may write it once more meanwhile, and that is news (#172).
+        let signature = Self.signature(for: request, base: stamp)
         loadTask = Task { @MainActor [weak self] in
             let doc = await DiffLoader.load(request)
             guard let self, !Task.isCancelled, self.request == request else { return }
-            self.signature = Self.signature(for: request, base: stamp)
+            if doc.isUnread { self.askAgainLater() } else { self.unreadTries = 0 }
+            if doc.isUnread, showsIt {
+                // What is on screen stays there, and the next look at the file asks again (#172).
+                self.signature = nil
+                self.isLoading = false
+                self.pendingLine = nil
+                return
+            }
+            self.signature = signature
             self.loadedStamp = stamp
             self.apply(doc, preserveScroll: preserveScroll)
+        }
+    }
+
+    /// Git or the disk may give the file a moment later, and until then nothing else need happen in the project (#172):
+    /// asks again after a second, then after two, four, up to half a minute. What is on another computer is looked at
+    /// every few seconds anyway.
+    private func askAgainLater() {
+        guard request?.root.isSSH == false else { return }
+        let pause = min(1 << min(unreadTries, 5), 30)
+        unreadTries += 1
+        unreadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(pause) * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.reloadIfStale(base: self.baseStamp)
         }
     }
 
@@ -412,14 +478,18 @@ final class ViewerModel: CodeCanvasDelegate {
 
     /// Scrolls to a 1-based line of the new side and tints it.
     func reveal(line: Int) {
-        guard let container, let doc = document, case .text = doc.content, !doc.right.lines.isEmpty else { return }
-        let index = max(0, min(line - 1, doc.right.lines.count - 1))
+        guard let container, let doc = document, case .text = doc.content else { return }
+        // The new side, but for two texts (#135): there, the one being typed in.
+        let side = container.canvas.editSide
+        let count = doc.buffer(side).lines.count
+        guard count > 0 else { return }
+        let index = max(0, min(line - 1, count - 1))
         // A line folded away comes out of its fold, caret or not (a file that cannot be edited has none).
-        container.canvas.unfold(line: index, side: .right)
+        container.canvas.unfold(line: index, side: side)
         container.canvas.placeCaret(line: index)
         revealInMarkdown(line: index)
-        container.canvas.focusLine = (.right, index)
-        container.scroll(toRow: container.canvas.row(forLine: index, side: .right), fraction: 0.35, animated: false)
+        container.canvas.focusLine = (side, index)
+        container.scroll(toRow: container.canvas.row(forLine: index, side: side), fraction: 0.35, animated: false)
         detachedFromFocus = true
     }
 
@@ -433,6 +503,9 @@ final class ViewerModel: CodeCanvasDelegate {
         var target: Int
         if let current = focusedHunk, !detachedFromFocus {
             target = current + delta
+        } else if focusedHunk == nil, texts != nil, !detachedFromFocus {
+            // Two texts just pasted are where the pasting left them: the differences are gone through from the start.
+            target = delta > 0 ? 0 : count - 1
         } else if delta > 0 {
             // After manual scrolling, continue from what is on screen rather than the old focus.
             let top = container.topRow
@@ -456,7 +529,7 @@ final class ViewerModel: CodeCanvasDelegate {
         container.canvas.focusedHunk = index
         if let doc = document, doc.hunks.indices.contains(index) {
             container.canvas.unfold(hunk: index)
-            container.canvas.placeCaret(line: doc.hunks[index].rightStart)
+            container.canvas.placeCaret(line: container.canvas.editSide == .left ? doc.hunks[index].leftStart : doc.hunks[index].rightStart)
             revealInMarkdown(line: doc.hunks[index].rightStart)
         }
         container.scroll(toRow: container.canvas.hunkRow(index), fraction: 0.25, animated: animated)
@@ -464,6 +537,7 @@ final class ViewerModel: CodeCanvasDelegate {
 
     /// At the last change the first press only hints; a second press moves to the next file.
     private func stepFileWithConfirmation(_ delta: Int) {
+        if texts != nil { return stepRoundTexts(delta) }
         if hunkCount == 0 || (armed?.delta == delta && Date().timeIntervalSince(armed!.at) < 3) {
             armed = nil
             landOnLastHunk = delta < 0
@@ -503,6 +577,7 @@ final class ViewerModel: CodeCanvasDelegate {
     func toggleWhitespace() {
         settings.ignoreWhitespace.toggle()
         settings.save()
+        if texts != nil { return ignoreWhitespaceInTexts(settings.ignoreWhitespace) }
         guard var request else { return }
         request.ignoreWhitespace = settings.ignoreWhitespace
         load(request, line: nil, preserveScroll: true)
@@ -516,7 +591,7 @@ final class ViewerModel: CodeCanvasDelegate {
         let line = container.canvas.currentLineNumber() - 1
         container.canvas.wrapsLines = settings.wrapLines
         container.updateDocumentSize()
-        container.scroll(toRow: container.canvas.row(forLine: line, side: .right), fraction: 0.3, animated: false)
+        container.scroll(toRow: container.canvas.row(forLine: line, side: container.canvas.editSide), fraction: 0.3, animated: false)
     }
 
     /// Whether holding the scroll past the end of a diff moves to the next or previous file (a setting, off by default).
@@ -541,7 +616,7 @@ final class ViewerModel: CodeCanvasDelegate {
     private func applyScrollIntoNextFile() {
         guard let container else { return }
         container.stopOverscroll()
-        container.onOverscroll = settings.scrollIntoNextFile ? { [weak self] delta in self?.stepFileByPulling(delta) } : nil
+        container.onOverscroll = settings.scrollIntoNextFile && texts == nil ? { [weak self] delta in self?.stepFileByPulling(delta) } : nil
     }
 
     /// Folds unchanged code away, or shows it all again (#22).
@@ -553,7 +628,7 @@ final class ViewerModel: CodeCanvasDelegate {
         let line = container.canvas.currentLineNumber() - 1
         container.canvas.foldsUnchanged = settings.foldUnchanged
         container.updateDocumentSize()
-        container.scroll(toRow: container.canvas.row(forLine: line, side: .right), fraction: 0.3, animated: false)
+        container.scroll(toRow: container.canvas.row(forLine: line, side: container.canvas.editSide), fraction: 0.3, animated: false)
     }
 
     // MARK: Folding code (#114)
@@ -573,7 +648,7 @@ final class ViewerModel: CodeCanvasDelegate {
         let line = container.canvas.currentLineNumber() - 1
         change(container.canvas)
         container.updateDocumentSize()
-        container.scroll(toRow: container.canvas.row(forLine: line, side: .right), fraction: 0.3, animated: false)
+        container.scroll(toRow: container.canvas.row(forLine: line, side: container.canvas.editSide), fraction: 0.3, animated: false)
     }
 
     /// Shows or hides the file in miniature beside the code (#126).
@@ -673,7 +748,8 @@ final class ViewerModel: CodeCanvasDelegate {
         for side in [Side.left, Side.right] {
             if side == .left, doc.isPlainFile { continue }
             let lines = doc.buffer(side).lines
-            // The left side repeats every unchanged line; only its changed lines are navigation stops.
+            // The left side repeats every unchanged line; only its changed lines are navigation stops (all of them while a
+            // text to compare it with has yet to be pasted, #135).
             var hunkIndex = 0
             for (index, line) in lines.enumerated() where line.utf8.count >= queryBytes {
                 let text = line as NSString
@@ -688,8 +764,8 @@ final class ViewerModel: CodeCanvasDelegate {
                 }
                 guard !ranges.isEmpty else { continue }
                 bySide[side.rawValue][index] = ranges
-                var isStop = side == .right
-                if side == .left {
+                var isStop = side == .right || (texts != nil && doc.right.isBlank)
+                if !isStop {
                     while hunkIndex < doc.hunks.count, doc.hunks[hunkIndex].leftStart + doc.hunks[hunkIndex].leftCount <= index { hunkIndex += 1 }
                     isStop = hunkIndex < doc.hunks.count && doc.hunks[hunkIndex].leftStart <= index
                 }

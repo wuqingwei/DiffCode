@@ -5,10 +5,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::components::{self, ListView, ViewState};
-use super::project_panel::{draw_change_row, hover_tip, reveal_items, tab_button, RowClicks};
+use super::project_panel::{add_patch_items, draw_change_row, hover_tip, reveal_items, tab_button, RowClicks};
 use crate::app::change_tree::{ChangeRow, RowKind};
 use crate::app::edits::{can_delete, can_rollback};
 use crate::app::group_changes::split;
+use crate::app::listing::Listing;
 use crate::app::project::ProjectId;
 use crate::app::settings::COMMIT_BOX_RANGE;
 use crate::app::{ids, App, MenuItem, PlatformRequest};
@@ -60,12 +61,12 @@ pub fn group_panel(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mu
         }
         return;
     }
-    let rows = app.group_rows(&folder);
-    if rows.is_empty() {
+    let listing = vs.listing(ids::list().with("group-changes"), app.group_listing_key(&folder), |key| app.group_listing(&folder, key));
+    if listing.rows.is_empty() {
         components::empty_state(ui, area, Icon::Filter, &l("No files match", "没有匹配的文件"), "");
         return;
     }
-    list(app, vs, ui, &folder, rows, area);
+    list(app, vs, ui, &folder, &listing, area);
 }
 
 /// The top row, level with the window's title bar, as a repository's own list has it: the list's name and count, then
@@ -116,10 +117,10 @@ fn tabs(app: &mut App, ui: &mut Ui, folder: &Path, total: usize, rect: Rect) {
     }
 }
 
-fn list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, folder: &Path, rows: Vec<ChangeRow>, area: Rect) {
+fn list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, folder: &Path, listing: &Listing, area: Rect) {
     let t = ui.theme;
-    let ticks = app.group_inclusions(&rows, folder);
-    let row_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let rows = &listing.rows;
+    let members = app.group_projects(folder);
     let selected = app.group_selection.clone();
     let multi = app.group_selected_ids.clone();
     let flat = app.settings.flat_list;
@@ -127,12 +128,12 @@ fn list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, folder: &Path, rows: Vec
     let mut clicks = RowClicks::default();
     let row_h = t.s(24.0);
     let list_id = ids::list();
-    let memory = list_id.with("group-changes");
-    let view = ListView::new(list_id, area, row_h, &row_ids, selected.as_deref()).multi(&multi).draggable();
+    let memory = list_id.with(("group-changes", folder));
+    let view = ListView::new(list_id, area, row_h, &listing.ids, selected.as_deref()).multi(&multi).draggable().steady();
     let result = components::list(ui, vs.list(memory), view, |ui, i, r, _, _| {
-        draw_change_row(ui, list_id, &rows[i], i, r, flat, Some((ticks[i], staging)), &mut clicks);
+        draw_change_row(ui, list_id, &rows[i], i, r, flat, Some((app.group_inclusion(&rows[i], &members, listing), staging)), &mut clicks);
     });
-    hover_tip(ui, vs, area, row_h, &rows, memory, !staging);
+    hover_tip(ui, vs, area, row_h, rows, memory, !staging);
 
     if let Some(set) = result.multi.clone() {
         app.group_selected_ids = set;
@@ -242,11 +243,13 @@ fn row_menu(app: &mut App, folder: &Path, row: &ChangeRow) -> Vec<MenuItem> {
             items.push(MenuItem::new(l("Show History", "查看历史"), move |app| app.show_history_of_path(&path, id)));
         }
         items.push(MenuItem::separator());
-        add_edit_items(targets, &mut items);
+        add_edit_items(targets.clone(), &mut items);
+        add_group_patch_items(app, targets, &mut items);
         reveal_items(app, id, &file.path, &mut items);
         return items;
     }
-    add_edit_items(targets, &mut items);
+    add_edit_items(targets.clone(), &mut items);
+    add_group_patch_items(app, targets, &mut items);
     let r = row.clone();
     items.push(MenuItem::new(if row.expanded { l("Collapse", "折叠") } else { l("Expand", "展开") }, move |app| app.toggle_group_row(&r)));
     let f = folder.to_path_buf();
@@ -259,6 +262,14 @@ fn row_menu(app: &mut App, folder: &Path, row: &ChangeRow) -> Vec<MenuItem> {
         }
     }
     items
+}
+
+/// "Create Patch…" and "Copy as Patch" (#141): a patch is of one repository.
+fn add_group_patch_items(app: &App, targets: Vec<(ProjectId, Vec<FileChange>)>, items: &mut Vec<MenuItem>) {
+    let mut parts = targets.into_iter().filter(|(_, files)| files.iter().any(crate::core::patches::takes));
+    if let (Some((id, files)), None) = (parts.next(), parts.next()) {
+        add_patch_items(app, id, files, items);
+    }
 }
 
 /// "Rollback…" and "Delete…" for whatever the menu applies to, in each repository.
@@ -302,19 +313,27 @@ fn commit_panel(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, folder:
     let (mut added, mut deleted) = (0usize, 0usize);
     for p in members.iter().filter_map(|id| app.project(*id)) {
         total += p.changed_files().len();
-        let picked = p.included_changes();
-        if picked.is_empty() {
+        let (mut picked, mut more, mut fewer) = (0, 0, 0);
+        let mut out = Vec::new();
+        for change in p.included() {
+            picked += 1;
+            more += change.additions.unwrap_or(0);
+            fewer += change.deletions.unwrap_or(0);
+            // In the staging-area mode (#35) lines left out are the index's business: its counts are exact.
+            if !p.staging() && !p.excluded_lines.is_empty() {
+                out.extend(p.excluded_lines.get(&change.path));
+            }
+        }
+        if picked == 0 {
             continue;
         }
         repositories += 1;
-        included += picked.len();
-        // In the staging-area mode (#35) lines left out are the index's business: its counts are exact.
-        let out: Vec<_> = if p.staging() { Vec::new() } else { picked.iter().filter_map(|c| p.excluded_lines.get(&c.path)).collect() };
+        included += picked;
         partial += out.iter().filter(|s| !s.is_empty()).count();
         let out_added: usize = out.iter().map(|s| s.iter().filter(|l| !l.removed).count()).sum();
         let out_removed: usize = out.iter().map(|s| s.iter().filter(|l| l.removed).count()).sum();
-        added += picked.iter().map(|c| c.additions.unwrap_or(0)).sum::<usize>().saturating_sub(out_added);
-        deleted += picked.iter().map(|c| c.deletions.unwrap_or(0)).sum::<usize>().saturating_sub(out_removed);
+        added += more.saturating_sub(out_added);
+        deleted += fewer.saturating_sub(out_removed);
     }
     let committing = app.is_group_committing;
     let has_message = !app.group_message_text(folder).trim().is_empty();
@@ -354,6 +373,8 @@ fn commit_panel(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, folder:
     }
     let buttons = Rect::new(b.x + t.s(6.0), b.bottom() - t.s(6.0) - t.s(24.0), b.w - t.s(12.0), t.s(24.0));
     let text_rect = Rect::new(b.x + t.s(10.0), b.y + t.s(7.0), b.w - t.s(20.0), buttons.y - t.s(4.0) - b.y - t.s(7.0));
+    let target = crate::app::ai_actions::MessageTarget::Group(folder.to_path_buf());
+    let text_rect = super::commit_panel::above_generation(ui, app, &target, text_rect);
     let field = app.group_message(folder);
     if !field.multiline {
         field.multiline = true;
@@ -383,7 +404,7 @@ fn commit_panel(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, folder:
     let w = t.s(11.0) + spin + tw + t.s(6.0) + hw + t.s(11.0);
     let cy = buttons.center().y;
     let cb = Rect::new(buttons.right() - w, buttons.y, w, buttons.h);
-    super::commit_panel::generate_button(ui, app, crate::app::ai_actions::MessageTarget::Group(folder.to_path_buf()), buttons, cb.x - t.s(4.0));
+    super::commit_panel::generate_button(ui, app, target, buttons, cb.x - t.s(4.0));
     let r = ui.interact(Id::new("group-commit-button"), cb);
     let fill = t.accent.alpha(if can_commit { if r.hovered { 0.88 } else { 1.0 } } else { 0.38 });
     ui.round(cb, t.s(6.0), fill);

@@ -56,9 +56,13 @@ extension AppStore {
                 }
                 let url = URL.ssh(location.target, path: top)
                 if let existing = self.projects.first(where: { $0.key == url.projectKey }) {
+                    // A work tree git listed (#166), now added by hand: it stays whatever happens to the list.
+                    existing.isDerived = false
                     self.select(existing)
+                    self.persistProjects()
                     self.showToast(L("Already in the list", "已经在列表里了"))
                     // One added before may hold repositories that are not listed yet (#125).
+                    self.listAgain(inside: existing.key)
                     self.lookInside([existing])
                     return
                 }
@@ -79,12 +83,14 @@ extension AppStore {
     /// Adds the repositories found inside a folder there, each in its own right, and keeps the folder as their group
     /// (#32), as a folder on this Mac is kept: in the main window, where a window of one folder is that group already.
     private func addSSHWorkspace(_ folder: URL, repositories: [URL], label: String) {
-        if single == nil, !projectGroups.contains(folder.projectKey) { projectGroups.append(folder.projectKey) }
+        if isMainWindow, !projectGroups.contains(folder.projectKey) { projectGroups.append(folder.projectKey) }
+        listAgain(inside: folder.projectKey)
         var added = 0
         var landed: Project?
         var listed: [Project] = []
         for root in repositories {
             if let existing = projects.first(where: { $0.key == root.projectKey }) {
+                existing.isDerived = false
                 landed = landed ?? existing
                 listed.append(existing)
                 continue

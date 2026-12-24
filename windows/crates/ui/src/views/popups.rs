@@ -1,13 +1,16 @@
 //! The popup layer: dims the window and floats the active popup near the top (Search Everywhere, Find in Files, Go
 //! to Line, the keymap, the settings); dialogs and the Git graph have their own look.
 
+use std::collections::HashMap;
+
 use super::components::{self, ViewState};
 use super::{dialog, git_graph};
-use crate::app::commands::{commands, Group, Shortcut};
+use crate::app::commands::{commands, english_titles, Group, Shortcut};
 use crate::app::keymap;
+use crate::app::push_targets::RemoteBranchUse;
 use crate::app::search::{QuickItem, QuickOpenMode};
 use crate::ai_api::KeyPlace;
-use crate::app::settings::{AiTool, Appearance, AuthorAvatars, CodeCursor, Language, MessageStyle, SettingsSection, TerminalCursor};
+use crate::app::settings::{AiTool, Appearance, AuthorAvatars, BranchDoubleClick, CodeCursor, Language, MessageStyle, ProjectOrder, ProjectPlace, SettingsSection, TerminalCursor};
 use crate::app::{ids, App, MenuItem, Popup};
 use crate::core::history::RefKind;
 use crate::core::lang::l;
@@ -137,7 +140,9 @@ fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rec
     let pad = t.s(6.0);
     let n = app.quick_open.items.len();
     let list_h = if n == 0 { t.s(76.0) } else { (n as f32 * row_h + pad * 2.0).min(t.s(440.0)) };
-    let h = (header_h + 1.0 + list_h + 1.0 + footer_h).min(room.h);
+    // Git ▸ Merge…'s boxes (#133), over the footer.
+    let options_h = if app.quick_open.scope == QuickOpenMode::Merge { t.s(34.0) + 1.0 } else { 0.0 };
+    let h = (header_h + 1.0 + list_h + 1.0 + footer_h + options_h).min(room.h);
     let rect = Rect::new(room.x, room.y, room.w, h).snapped(ui.painter.scale());
     panel(ui, rect);
     let scope = app.quick_open.scope;
@@ -180,7 +185,7 @@ fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rec
     let icon = t.s(16.0);
     ui.icon(Icon::Search, Rect::new(header.x + t.s(16.0), cy - icon / 2.0, icon, icon), t.text2);
     let mut right = header.right() - t.s(16.0);
-    if matches!(scope, QuickOpenMode::All | QuickOpenMode::Files | QuickOpenMode::Actions) {
+    if matches!(scope, QuickOpenMode::All | QuickOpenMode::Files | QuickOpenMode::Actions) && !app.is_comparison_window() {
         let tabs = [(QuickOpenMode::All, l("All", "全部")), (QuickOpenMode::Files, l("Files", "文件")), (QuickOpenMode::Actions, l("Actions", "操作"))];
         let total: f32 = tabs.iter().map(|(s, title)| scope_tab_width(ui, title, *s == scope)).sum::<f32>() + t.s(2.0) * 2.0;
         let mut x = right - total;
@@ -194,6 +199,21 @@ fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rec
             x += w + t.s(2.0);
         }
     }
+    if scope == QuickOpenMode::Merge {
+        let branch = app.quick_open.merge_target.clone();
+        let target = lf!("Merge into {branch}", "合并到 {branch}");
+        let font = t.font_w(12.0, Weight::Semibold);
+        let w = ui.text_width(&target, font).ceil().min(rect.w * 0.4);
+        ui.label_with(Rect::new(right - w, header.y, w + 1.0, header.h), &target, font, t.text2, Align::Left, Overflow::EllipsisMiddle);
+        right -= w + t.s(12.0);
+    }
+    if let (QuickOpenMode::RemoteBranches, RemoteBranchUse::Push { local }) = (scope, &app.quick_open.remote_use) {
+        let title = lf!("Push {local} to", "推送 {local} 到");
+        let font = t.font_w(12.0, Weight::Semibold);
+        let w = ui.text_width(&title, font).ceil().min(rect.w * 0.4);
+        ui.label_with(Rect::new(right - w, header.y, w + 1.0, header.h), &title, font, t.text2, Align::Left, Overflow::EllipsisMiddle);
+        right -= w + t.s(12.0);
+    }
     if app.quick_open.is_indexing {
         components::spinner(ui, crate::geom::Point::new(right - t.s(8.0), cy), t.s(6.0), t.text3);
         right -= t.s(24.0);
@@ -205,6 +225,9 @@ fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rec
         QuickOpenMode::Recent => l("Recent files", "最近的文件"),
         QuickOpenMode::Branches => l("Compare the working tree with a branch, tag or commit", "将工作区与分支、标签或提交比较"),
         QuickOpenMode::Stashes => l("Stashes", "Stash 列表"),
+        QuickOpenMode::Merge => l("Pick a branch to merge", "选择要合并的分支"),
+        QuickOpenMode::RemoteBranches if app.quick_open.remote_use == RemoteBranchUse::Pull => l("Pick the remote branch to pull", "选择要拉取的远程分支"),
+        QuickOpenMode::RemoteBranches => l("Pick a remote branch", "选择远程分支"),
     };
     let fx = header.x + t.s(16.0) + icon + t.s(10.0);
     let field_rect = Rect::new(fx, cy - t.s(12.0), (right - fx).max(t.s(60.0)), t.s(24.0));
@@ -224,11 +247,15 @@ fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rec
     ui.hline(rect.x, header.bottom(), rect.w, t.hairline);
 
     // The list.
-    let list = Rect::new(rect.x, header.bottom() + 1.0, rect.w, h - header_h - footer_h - 2.0);
+    let list = Rect::new(rect.x, header.bottom() + 1.0, rect.w, h - header_h - footer_h - options_h - 2.0);
     if n == 0 {
         let text = match scope {
-            QuickOpenMode::Branches if app.quick_open.is_indexing => l("Reading branches…", "正在读取分支…"),
-            QuickOpenMode::Branches => l("No branches · type a commit hash", "没有分支 · 可输入提交哈希"),
+            QuickOpenMode::Branches | QuickOpenMode::Merge | QuickOpenMode::RemoteBranches if app.quick_open.is_indexing => l("Reading branches…", "正在读取分支…"),
+            QuickOpenMode::Branches | QuickOpenMode::Merge => l("No branches · type a commit hash", "没有分支 · 可输入提交哈希"),
+            QuickOpenMode::RemoteBranches if app.quick_open.remote_use == RemoteBranchUse::Pull => {
+                l("No such remote branch · one made just now shows after a fetch", "没有这个远程分支 · 刚新建的要先获取一次")
+            }
+            QuickOpenMode::RemoteBranches => l("Not a valid branch name", "不是有效的分支名"),
             QuickOpenMode::Stashes if app.quick_open.is_indexing => l("Reading stashes…", "正在读取 stash…"),
             QuickOpenMode::Stashes if app.quick_open.field.text.is_empty() => l("No stashes", "没有 stash"),
             _ if app.quick_open.is_indexing => l("Indexing files…", "正在索引文件…"),
@@ -274,13 +301,30 @@ fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rec
     // The footer.
     let footer = Rect::new(rect.x, rect.bottom() - footer_h, rect.w, footer_h);
     ui.hline(rect.x, footer.y - 1.0, rect.w, t.hairline);
+    if scope == QuickOpenMode::Merge {
+        let row = Rect::new(rect.x, footer.y - options_h, rect.w, options_h - 1.0);
+        ui.hline(rect.x, row.y - 1.0, rect.w, t.hairline);
+        merge_options_row(app, ui, row);
+    }
     let fcy = footer.center().y;
     let mut x = footer.x + t.s(14.0);
     x = hint(ui, x, fcy, "↑↓", &l("Navigate", "选择"));
     let tip = match scope {
+        QuickOpenMode::Merge => {
+            x = hint(ui, x, fcy, "Enter", &l("Merge", "合并"));
+            l("Or type a tag or a commit", "也可输入标签或提交哈希")
+        }
         QuickOpenMode::Branches => {
             x = hint(ui, x, fcy, "Enter", &l("Compare", "比较"));
             l("Branches compare from where they forked from HEAD · or type a commit", "分支从与 HEAD 的分叉点开始比较 · 也可输入提交哈希")
+        }
+        QuickOpenMode::RemoteBranches => {
+            x = hint(ui, x, fcy, "Enter", &l("Choose", "确定"));
+            if app.quick_open.remote_use == RemoteBranchUse::Pull {
+                l("Branches as of the last fetch", "以上次获取到的分支为准")
+            } else {
+                l("Or type a new branch’s name", "也可输入新分支的名字")
+            }
         }
         QuickOpenMode::Stashes => {
             x = hint(ui, x, fcy, "Enter", &l("View", "查看"));
@@ -288,12 +332,65 @@ fn quick_open(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rec
         }
         _ => {
             x = hint(ui, x, fcy, "Enter", &l("Open", "打开"));
-            x = hint(ui, x, fcy, "Tab", &l("Switch tab", "切换标签"));
-            l("Tip: add :42 to jump to a line", "提示：末尾加 :42 可直接跳到该行")
+            if app.is_comparison_window() {
+                // Only actions to find there (#135).
+                String::new()
+            } else {
+                x = hint(ui, x, fcy, "Tab", &l("Switch tab", "切换标签"));
+                l("Tip: add :42 to jump to a line", "提示：末尾加 :42 可直接跳到该行")
+            }
         }
     };
     let tw = (footer.right() - t.s(14.0) - x).max(0.0);
     ui.label_with(Rect::new(x, footer.y, tw, footer.h), &tip, t.font(11.0), t.text3, Align::Right, Overflow::Ellipsis);
+}
+
+/// Git ▸ Merge…'s boxes (#133), as git's own options. The ones another decides are ticked or not, and dimmed.
+fn merge_options_row(app: &mut App, ui: &mut Ui, row: Rect) {
+    let t = ui.theme;
+    let o = app.quick_open.merge_options;
+    let boxes = [
+        (l("No fast-forward", "不快进"), "--no-ff", o.shows_no_fast_forward(), o.no_fast_forward_applies()),
+        (l("Squash", "压缩"), "--squash", o.squash, true),
+        (l("Don't commit", "不自动提交"), "--no-commit", o.shows_no_commit(), o.no_commit_applies()),
+    ];
+    let font = t.font(12.0);
+    let flag_font = t.mono(10.5);
+    let mut x = row.x + t.s(16.0);
+    for (i, (title, flag, on, enabled)) in boxes.into_iter().enumerate() {
+        let tw = ui.text_width(&title, font).ceil();
+        let fw = ui.text_width(flag, flag_font).ceil();
+        let w = t.s(16.0) + t.s(6.0) + tw + t.s(6.0) + fw;
+        let hit = ui.interact(Id::new("merge-option").with(i), Rect::new(x, row.y, w, row.h));
+        let check = if on { widgets::Check::On } else { widgets::Check::Off };
+        widgets::draw_checkbox(ui, Rect::new(x, row.y, t.s(16.0), row.h), check, enabled, hit.hovered && enabled);
+        let alpha = if enabled { 1.0 } else { 0.45 };
+        let lx = x + t.s(22.0);
+        ui.label_with(Rect::new(lx, row.y, tw + 1.0, row.h), &title, font, t.text.alpha(alpha), Align::Left, Overflow::Clip);
+        ui.label_with(Rect::new(lx + tw + t.s(6.0), row.y, fw + 1.0, row.h), flag, flag_font, t.text3.alpha(alpha), Align::Left, Overflow::Clip);
+        if hit.clicked && enabled {
+            let options = &mut app.quick_open.merge_options;
+            match i {
+                0 => options.no_fast_forward = !options.no_fast_forward,
+                1 => options.squash = !options.squash,
+                _ => options.no_commit = !options.no_commit,
+            }
+            app.focus_request = Some(ids::popup_field());
+        }
+        x += w + t.s(18.0);
+    }
+}
+
+/// A command's name, and beside it the English one where a search found it by that.
+fn command_name(ui: &mut Ui, rect: Rect, title: &str, english: Option<&str>) {
+    let t = ui.theme;
+    let font = t.font(13.0);
+    ui.label(rect, title, font, t.text);
+    let after = ui.text_width(title, font).ceil() + t.s(9.0);
+    if let Some(name) = english.filter(|_| rect.w - after > t.s(20.0)) {
+        let beside = Rect::new(rect.x + after, rect.y, rect.w - after, rect.h);
+        ui.label(beside, &name.replace('…', ""), t.font(11.5), t.text3);
+    }
 }
 
 fn quick_row(app: &App, ui: &mut Ui, item: &QuickItem, rect: Rect, current: Option<crate::app::project::ProjectId>) {
@@ -332,7 +429,7 @@ fn quick_row(app: &App, ui: &mut Ui, item: &QuickItem, rect: Rect, current: Opti
                 components::fuzzy_label(ui, Rect::new(dx, rect.y, right - dx - t.s(6.0), rect.h), directory, positions, 0, t.text3, t.font(11.5), Overflow::EllipsisMiddle);
             }
         }
-        QuickItem::Action { title, shortcut, icon, .. } => {
+        QuickItem::Action { title, english, shortcut, icon, .. } => {
             small_icon(ui, *icon, t.text2);
             if !shortcut.is_empty() {
                 let w = components::key_caps_width(ui, shortcut, 11.0);
@@ -340,12 +437,12 @@ fn quick_row(app: &App, ui: &mut Ui, item: &QuickItem, rect: Rect, current: Opti
                 right -= w + t.s(6.0);
             }
             let x = rect.x + slot + gap;
-            ui.label(Rect::new(x, rect.y, (right - x).max(0.0), rect.h), title, t.font(13.0), t.text);
+            command_name(ui, Rect::new(x, rect.y, (right - x).max(0.0), rect.h), title, english.as_deref());
         }
-        QuickItem::Script { title, .. } => {
+        QuickItem::Script { title, english, .. } => {
             small_icon(ui, Icon::Play, t.text2);
             let x = rect.x + slot + gap;
-            ui.label(Rect::new(x, rect.y, (right - x).max(0.0), rect.h), title, t.font(13.0), t.text);
+            command_name(ui, Rect::new(x, rect.y, (right - x).max(0.0), rect.h), title, english.as_deref());
         }
         QuickItem::Ref { r, positions } => {
             let icon = match r.kind {
@@ -371,7 +468,22 @@ fn quick_row(app: &App, ui: &mut Ui, item: &QuickItem, rect: Rect, current: Opti
         QuickItem::Revision(text) => {
             small_icon(ui, Icon::Code, t.text2);
             let x = rect.x + slot + gap;
-            ui.label(Rect::new(x, rect.y, (right - x).max(0.0), rect.h), &lf!("Compare with commit “{text}”", "与提交“{text}”比较"), t.font(13.0), t.text);
+            let title = if app.quick_open.scope == QuickOpenMode::Merge {
+                lf!("Merge “{text}”", "合并“{text}”")
+            } else {
+                lf!("Compare with commit “{text}”", "与提交“{text}”比较")
+            };
+            ui.label(Rect::new(x, rect.y, (right - x).max(0.0), rect.h), &title, t.font(13.0), t.text);
+        }
+        QuickItem::NewRemoteBranch(target) => {
+            small_icon(ui, Icon::Add, t.accent);
+            let x = rect.x + slot + gap;
+            let (font, small) = (t.font(13.0), t.font_w(10.5, Weight::Semibold));
+            let (name, label) = (target.name(), l("new branch", "新分支"));
+            let lw = ui.text_width(&label, small).ceil() + gap;
+            let nw = ui.text_width(&name, font).ceil().min((right - x - lw).max(0.0));
+            ui.label_with(Rect::new(x, rect.y, nw + 1.0, rect.h), &name, font, t.text, Align::Left, Overflow::EllipsisMiddle);
+            ui.label(Rect::new(x + nw + gap, rect.y, lw, rect.h), &label, small, t.accent);
         }
         QuickItem::Stash { entry, positions } => {
             small_icon(ui, Icon::Archive, t.text2);
@@ -810,6 +922,8 @@ fn outline(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, room: Rect) 
 /// A line of the keymap: a command and its keys, which a click lets the user change (#74) unless it is fixed.
 struct KeyRow {
     name: String,
+    /// Its English name, which the search looks at too.
+    english: Option<String>,
     keys: String,
     /// The command, when its keys can be changed.
     id: Option<&'static str>,
@@ -921,26 +1035,28 @@ fn keymap(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn Pla
     let filter = app.keymap_filter.text.trim().to_lowercase();
     let list = commands(app);
     let has_terminal = app.has_terminal();
-    let row_of = |c: &crate::app::commands::Command| KeyRow {
+    let mut english = if filter.is_empty() { HashMap::new() } else { english_titles(app) };
+    let mut row_of = |c: &crate::app::commands::Command| KeyRow {
         name: c.title.replace('…', ""),
+        english: english.remove(c.id),
         keys: c.shortcut_label(),
         id: (!c.fixed()).then_some(c.id),
         changed: app.shortcut_changed(c.id),
     };
-    let rows_for = |group: Group| -> Vec<KeyRow> { list.iter().filter(|c| c.group == group).map(row_of).collect() };
-    let fixed = |name: String, keys: &str| KeyRow { name, keys: keys.to_string(), id: None, changed: false };
+    let mut rows_for = |group: Group| -> Vec<KeyRow> { list.iter().filter(|c| c.group == group).map(&mut row_of).collect() };
+    let fixed = |en: &str, zh: &str, keys: &str| KeyRow { name: l(en, zh), english: Some(en.into()), keys: keys.into(), id: None, changed: false };
     let extras = vec![
-        fixed(l("Top / Bottom of File", "文件开头 / 末尾"), "Ctrl+Home / Ctrl+End"),
-        fixed(l("Delete Line", "删除行"), "Ctrl+Y"),
-        fixed(l("Redo", "重做"), "Ctrl+Shift+Z"),
-        fixed(l("Back to the File List", "回到文件列表"), "Esc"),
-        fixed(l("Zoom Text", "缩放文字"), "Ctrl+Wheel"),
+        fixed("Top / Bottom of File", "文件开头 / 末尾", "Ctrl+Home / Ctrl+End"),
+        fixed("Delete Line", "删除行", "Ctrl+Y"),
+        fixed("Redo", "重做", "Ctrl+Shift+Z"),
+        fixed("Back to the File List", "回到文件列表", "Esc"),
+        fixed("Zoom Text", "缩放文字", "Ctrl+Wheel"),
     ];
     let mut left: Vec<(String, Vec<KeyRow>)> = vec![(Group::Navigate.title(), rows_for(Group::Navigate))];
     if has_terminal {
         let mut rows = rows_for(Group::Terminal);
-        rows.push(fixed(l("Next / Previous Terminal (when focused)", "下一个 / 上一个终端（聚焦时）"), "Alt+→ / Alt+←"));
-        rows.push(fixed(l("Copy / Paste in Terminal", "终端内复制 / 粘贴"), "Ctrl+Shift+C / V"));
+        rows.push(fixed("Next / Previous Terminal (when focused)", "下一个 / 上一个终端（聚焦时）", "Alt+→ / Alt+←"));
+        rows.push(fixed("Copy / Paste in Terminal", "终端内复制 / 粘贴", "Ctrl+Shift+C / V"));
         left.push((Group::Terminal.title(), rows));
     }
     let right = vec![
@@ -956,7 +1072,8 @@ fn keymap(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn Pla
                 let rows: Vec<KeyRow> = if filter.is_empty() {
                     rows
                 } else {
-                    rows.into_iter().filter(|r| r.name.to_lowercase().contains(&filter) || r.keys.to_lowercase().contains(&filter)).collect()
+                    let has = |text: &str| text.to_lowercase().contains(&filter);
+                    rows.into_iter().filter(|r| has(&r.name) || has(&r.keys) || r.english.as_deref().is_some_and(has)).collect()
                 };
                 (title, rows)
             })
@@ -1170,12 +1287,33 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
                 let r = row(ui, &mut y, &l("Layout", "布局"));
                 super::layout_switches::settings_choices(app, ui, r.right(), r.center().y);
 
-                // A list in the sidebar, or tabs along the top of the window (#64).
+                // Under the projects, or a tab beside Changes and Log (#167).
+                let r = row(ui, &mut y, &l("Show the file tree in", "文件树显示在"));
+                super::layout_switches::file_tree_place(app, ui, Id::new("set-tree-place"), Rect::new(r.right() - control_w, r.y, control_w, r.h));
+
+                // A list in the sidebar, tabs along the top of the window (#64), or pictures at its left edge (#148).
                 let r = row(ui, &mut y, &l("Show projects as", "项目显示在"));
-                let titles = vec![l("Sidebar List", "左侧列表"), l("Tabs at the Top", "顶部标签")];
-                let current = usize::from(app.settings.project_tabs);
+                let titles: Vec<String> = ProjectPlace::ALL.iter().map(|p| p.title()).collect();
+                let current = ProjectPlace::ALL.iter().position(|p| *p == app.settings.project_place).unwrap_or(0);
                 if let Some(i) = segmented(ui, Id::new("set-project-tabs"), Rect::new(r.right() - control_w, r.y, control_w, r.h), &titles, current) {
-                    app.set_project_tabs(i == 1);
+                    app.set_project_place(ProjectPlace::ALL[i]);
+                }
+
+                // As dragged, or the one changed last first, which is read again on coming back to DiffCode (#142).
+                let r = row(ui, &mut y, &l("Order projects by", "项目排序"));
+                let titles: Vec<String> = ProjectOrder::ALL.iter().map(|o| o.title()).collect();
+                let current = ProjectOrder::ALL.iter().position(|o| *o == app.settings.project_order).unwrap_or(0);
+                if let Some(i) = segmented(ui, Id::new("set-project-order"), Rect::new(r.right() - control_w, r.y, control_w, r.h), &titles, current) {
+                    app.set_project_order(ProjectOrder::ALL[i]);
+                }
+                if app.settings.project_order == ProjectOrder::Recent {
+                    let line = Rect::new(body.x, y - t.s(12.0), body.w, t.s(24.0));
+                    let note = l(
+                        "Counts edits not committed yet · sorted again when you come back to DiffCode",
+                        "包括还没提交的修改 · 切回 DiffCode 时重新排序",
+                    );
+                    ui.label_with(line, &note, t.font(11.5), t.text3, Align::Right, Overflow::Ellipsis);
+                    y += t.s(28.0);
                 }
 
                 // How deep a folder added is searched for repositories (D#101).
@@ -1403,9 +1541,9 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
                 }
                 let line = Rect::new(body.x, y - t.s(12.0), body.w, t.s(24.0));
                 let note = if app.settings.confirm_commit_push {
-                    l("After the commit, the commits to push are listed for a last look", "提交后先列出要推送的提交，确认后再推送")
+                    l("The commits to push are listed first, also for the Push button above the changes", "先列出要推送的提交，确认后再推送；变更列表上方的「推送」按钮也一样")
                 } else {
-                    l("Pushes to the upstream right after the commit; a new branch still asks", "提交后直接推送到上游分支；新分支仍会先问你")
+                    l("Pushes at once, as does the Push button above the changes; a new branch still asks", "直接推送到上游分支，变更列表上方的「推送」按钮也一样；新分支仍会先问你")
                 };
                 ui.label_with(line, &note, t.font(11.5), t.text3, Align::Right, Overflow::Ellipsis);
                 y += t.s(28.0);
@@ -1437,6 +1575,18 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
                 }
                 let line = Rect::new(body.x, y - t.s(12.0), body.w, t.s(24.0));
                 ui.label_with(line, &author_avatars_note(app.settings.author_avatars), t.font(11.5), t.text3, Align::Right, Overflow::Ellipsis);
+                y += t.s(28.0);
+
+                // What a double-click on a branch in the Git graph does (#131).
+                let r = row(ui, &mut y, &l("Double-click a branch", "双击分支"));
+                let titles: Vec<String> = BranchDoubleClick::ALL.iter().map(|c| c.title()).collect();
+                let current = BranchDoubleClick::ALL.iter().position(|c| *c == app.settings.branch_double_click).unwrap_or(0);
+                if let Some(i) = segmented(ui, Id::new("set-branch-double-click"), Rect::new(r.right() - control_w, r.y, control_w, r.h), &titles, current) {
+                    app.settings.branch_double_click = BranchDoubleClick::ALL[i];
+                    app.settings.save();
+                }
+                let line = Rect::new(body.x, y - t.s(12.0), body.w, t.s(24.0));
+                ui.label_with(line, &branch_double_click_note(app.settings.branch_double_click), t.font(11.5), t.text3, Align::Right, Overflow::Ellipsis);
                 y += t.s(28.0);
 
                 let r = row(ui, &mut y, &l("Network proxy", "网络代理"));
@@ -1544,6 +1694,16 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
                     );
                     ui.label_with(line, &note, t.font(11.5), t.text3, Align::Right, Overflow::Ellipsis);
                     y += t.s(28.0);
+
+                    let r = row(ui, &mut y, &l("Notify when a command finishes", "命令完成时通知"));
+                    let titles = vec![l("Off", "关"), l("On", "开")];
+                    let current = usize::from(app.settings.notify_command_end);
+                    if let Some(i) = segmented(ui, Id::new("set-notify"), Rect::new(r.right() - control_w, r.y, control_w, r.h), &titles, current) {
+                        app.set_notify_command_end(i == 1);
+                    }
+                    let line = Rect::new(body.x, y - t.s(12.0), body.w, t.s(24.0));
+                    ui.label_with(line, &notify_note(), t.font(11.5), t.text3, Align::Right, Overflow::Ellipsis);
+                    y += t.s(28.0);
                 }
 
             }
@@ -1554,6 +1714,35 @@ fn settings(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn P
 }
 
 /// How tall a group of Settings is: its rows, the lines under some of them, and the margins.
+/// What a double-click on a branch does (#131), under its setting.
+pub fn branch_double_click_note(choice: BranchDoubleClick) -> String {
+    match choice {
+        BranchDoubleClick::Checkout => l(
+            "Checks it out; one checked out in another work tree opens that one",
+            "在 Git 树里双击检出分支；已在别的 worktree 里检出的，切换到那个 worktree",
+        ),
+        BranchDoubleClick::Compare => l(
+            "Lists what the current branch changed since it forked from that one",
+            "在 Git 树里双击列出当前分支自与它分叉以来的变更，检出在右键菜单里",
+        ),
+    }
+}
+
+/// Which commands are told about (#134), under the switch: what runs inside WSL or on another computer cannot be seen here.
+fn notify_note() -> String {
+    if cfg!(target_os = "linux") {
+        l(
+            "If it ran 10 seconds or more and DiffCode is in the background; not over SSH",
+            "运行 10 秒以上、结束时 DiffCode 不在前台才通知；SSH 上的命令除外",
+        )
+    } else {
+        l(
+            "If it ran 10 seconds or more and DiffCode is in the background; not in WSL or SSH",
+            "运行 10 秒以上、结束时 DiffCode 不在前台才通知；WSL 和 SSH 里的命令除外",
+        )
+    }
+}
+
 /// What the author pictures setting does (#82), under it.
 pub fn author_avatars_note(choice: AuthorAvatars) -> String {
     match choice {
@@ -1571,15 +1760,15 @@ fn settings_height(app: &App, ui: &Ui, section: SettingsSection, restart: bool, 
     let (rows, notes, extra) = match section {
         // Restart Now under the language, the note under how deep added folders are searched (D#101), and the
         // version with Check Now under the updates.
-        SettingsSection::General => (6 + usize::from(updates), 1, if restart { 32.0 } else { 0.0 } + if updates { 32.0 } else { 0.0 }),
+        SettingsSection::General => (7 + usize::from(updates), 1, if restart { 32.0 } else { 0.0 } + if updates { 32.0 } else { 0.0 }),
         SettingsSection::Themes => return t.s(super::themes::HEIGHT + 40.0),
         SettingsSection::Fonts => (if app.has_terminal() { 7 } else { 4 }, 0, 0.0),
         // The web pictures' line.
         SettingsSection::Viewer => (6, 1, 0.0),
         // The staging area's, Commit and Push's (#62), the automatic fetch's (#51), the author pictures' (#82), the
-        // proxy's (#66), the AI's (#35), the message format's (#123) and the terminal shell's (#92); the
-        // double-click's row (#104) has none.
-        SettingsSection::Git => (9 + usize::from(app.has_terminal()), 7 + usize::from(app.has_terminal()), 0.0),
+        // branch double-click's (#131), the proxy's (#66), the AI's (#35), the message format's (#123) and, with a
+        // terminal, its shell's (#92) and the notifications' (#134); the file tree double-click's row (#104) has none.
+        SettingsSection::Git => (10 + if app.has_terminal() { 2 } else { 0 }, 8 + if app.has_terminal() { 2 } else { 0 }, 0.0),
     };
     let rows = rows as f32;
     t.s(20.0) * 2.0 + rows * t.s(28.0) + (rows - 1.0) * t.s(16.0) + notes as f32 * t.s(28.0) + t.s(extra)
@@ -1766,7 +1955,7 @@ fn font_menu(choices: Option<&FontChoices>, picked: Option<&str>, choose: fn(&mu
 }
 
 /// A segmented control. Returns the segment clicked.
-fn segmented(ui: &mut Ui, id: Id, rect: Rect, titles: &[String], current: usize) -> Option<usize> {
+pub(super) fn segmented(ui: &mut Ui, id: Id, rect: Rect, titles: &[String], current: usize) -> Option<usize> {
     let t = ui.theme;
     let rect = Rect::new(rect.x, rect.center().y - t.s(12.0), rect.w, t.s(24.0));
     ui.round(rect, t.s(6.0), t.text.alpha(0.08));

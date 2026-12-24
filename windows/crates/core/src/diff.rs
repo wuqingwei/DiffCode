@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::Instant;
 
+use crate::folder_comparison;
 use crate::git::{self, ChangeKind, EMPTY_TREE, INDEX_REV};
 use crate::lang::l;
 use crate::remote::ConflictBase;
+use crate::submodule;
 use crate::syntax::{self, LanguageSpec, State, SyntaxSpan};
-use crate::text_codec::{self, TextFormat};
+use crate::text_codec::{self, LineBreak, TextFormat};
 use crate::text_editing::{self, Replacement, TextPosition};
 use crate::util::byte_size_string;
 
@@ -55,6 +57,11 @@ impl TextBuffer {
         self.lines.is_empty()
     }
 
+    /// Nothing is written in it: no lines, or the one empty line of a text being typed.
+    pub fn is_blank(&self) -> bool {
+        self.lines.len() <= 1 && self.lines.first().is_none_or(|l| l.is_empty())
+    }
+
     pub fn max_columns(&self) -> usize {
         self.max_columns
     }
@@ -81,6 +88,10 @@ impl TextBuffer {
         let count = self.lines.len();
         let result = text_editing::replace(&mut self.lines, from, to, text);
         let raw = result.raw;
+        // With every line replaced, none of the old ones is the widest any more.
+        if raw.removed == count {
+            self.max_columns = 0;
+        }
         for row in raw.start..raw.start + raw.inserted {
             self.max_columns = self.max_columns.max(Self::columns(&self.lines[row]));
         }
@@ -171,6 +182,18 @@ impl Hunk {
     pub fn right_end(&self) -> usize {
         self.right_start + self.right_count
     }
+
+    /// The same change with its sides exchanged.
+    pub fn mirrored(&self) -> Hunk {
+        Hunk {
+            left_start: self.right_start,
+            left_count: self.right_count,
+            right_start: self.left_start,
+            right_count: self.left_count,
+            left_inline: self.right_inline.clone(),
+            right_inline: self.left_inline.clone(),
+        }
+    }
 }
 
 /// A run of lines that scrolls as a unit. Unchanged runs have equal counts on both sides;
@@ -214,6 +237,15 @@ pub enum Side {
     Right,
 }
 
+impl Side {
+    pub fn other(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Content {
     Text,
@@ -228,12 +260,18 @@ pub struct SideFile {
     pub exists: bool,
     /// Its last line ends with a line break.
     pub final_newline: bool,
+    /// How its lines end; None when it has no line break.
+    pub line_break: Option<LineBreak>,
 }
 
 impl SideFile {
     /// For the bytes a side was read from; None when there is no file there.
     pub fn of(data: Option<&[u8]>) -> Self {
-        SideFile { exists: data.is_some(), final_newline: data.is_some_and(text_codec::ends_with_newline) }
+        SideFile {
+            exists: data.is_some(),
+            final_newline: data.is_some_and(text_codec::ends_with_newline),
+            line_break: data.filter(|d| !is_utf16(d)).and_then(LineBreak::of),
+        }
     }
 }
 
@@ -254,6 +292,10 @@ pub struct DiffDocument {
     pub load_milliseconds: f64,
     /// Set when the right side is a file in the working tree: how to write it back, or why it cannot be.
     pub editing: Option<EditInfo>,
+    /// No file, but the commit a submodule is at (`submodule`): nothing to edit, roll back line by line or annotate.
+    pub is_submodule: bool,
+    /// Git or the disk failed at it, so there is only a message: worth asking for again (#172).
+    pub is_unread: bool,
     /// The files the two sides of a comparison were read from, as "Copy This Change" names them (#115).
     pub left_file: SideFile,
     pub right_file: SideFile,
@@ -277,6 +319,8 @@ impl DiffDocument {
             note: None,
             load_milliseconds: 0.0,
             editing: None,
+            is_submodule: false,
+            is_unread: false,
             left_file: SideFile::default(),
             right_file: SideFile::default(),
             unified_cache: std::cell::OnceCell::new(),
@@ -318,11 +362,75 @@ impl DiffDocument {
         self.hunks.iter().map(|h| h.left_count).sum()
     }
 
+    /// The titles over the two sides, with how their lines end where that is a change of its own: the text of the lines
+    /// is what is compared, so nothing else shows it. In the working tree CRLF is mostly git's doing (`core.autocrlf`,
+    /// `.gitattributes`): `counted`, how many lines git says were added and removed, tells whether it is.
+    pub fn titles(&self, counted: impl FnOnce() -> Option<(usize, usize)>) -> (String, String) {
+        let titles = (self.left_title.clone(), self.right_title.clone());
+        let (Some(old), Some(new)) = (self.left_file.line_break, self.right_file.line_break) else { return titles };
+        let is_change = || {
+            let is_mixed = old == LineBreak::Mixed || new == LineBreak::Mixed;
+            counted().is_some_and(|counted| self.counts_line_endings(counted, is_mixed))
+        };
+        if old == new || (self.editing.is_some() && !is_change()) {
+            return titles;
+        }
+        (format!("{} · {}", titles.0, old.name()), format!("{} · {}", titles.1, new.name()))
+    }
+
+    /// Whether git, which says how many lines were added and removed, takes lines for changed that only end otherwise.
+    fn counts_line_endings(&self, (added, removed): (usize, usize), is_mixed: bool) -> bool {
+        let same = self.left.len().saturating_sub(self.deletions());
+        if same * 2 < self.left.len().min(self.right.len()) {
+            // Written anew: that counts whole too, though a blank line of it may be the same as before.
+            return false;
+        }
+        if is_mixed {
+            return added > self.additions() && removed > self.deletions();
+        }
+        // Every line of the old version that has a line break is gone then, whatever was typed since git counted.
+        removed + usize::from(!self.left_file.final_newline) >= self.left.len()
+    }
+
     pub fn buffer(&self, side: Side) -> &TextBuffer {
         match side {
             Side::Left => &self.left,
             Side::Right => &self.right,
         }
+    }
+
+    pub fn buffer_mut(&mut self, side: Side) -> &mut TextBuffer {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        }
+    }
+
+    /// Colours a side as `language`, keeping what editing it needs to colour it on; plain text has no colours.
+    pub fn colour(&mut self, side: Side, language: &'static LanguageSpec) {
+        let buffer = self.buffer_mut(side);
+        if std::ptr::eq(language, &*syntax::PLAIN) {
+            buffer.spans = Vec::new();
+            buffer.states = None;
+        } else {
+            let (spans, states) = syntax::highlight_tracking(&buffer.lines, language);
+            buffer.spans = spans;
+            buffer.states = Some(states);
+        }
+    }
+
+    /// One side has no text at all.
+    pub fn has_blank_side(&self) -> bool {
+        self.left.is_blank() || self.right.is_blank()
+    }
+
+    /// Exchanges the two sides, their titles and their changes with them.
+    pub fn swap_sides(&mut self) {
+        std::mem::swap(&mut self.left, &mut self.right);
+        std::mem::swap(&mut self.left_title, &mut self.right_title);
+        std::mem::swap(&mut self.left_file, &mut self.right_file);
+        let hunks = self.hunks.iter().map(Hunk::mirrored).collect();
+        self.set_hunks(hunks);
     }
 
     /// New hunks for the same two sides, e.g. after the right side was edited.
@@ -945,6 +1053,9 @@ pub enum Source {
     File,
     /// A file as commit `hash` has it, on its own as a plain file shows (#119); never edited.
     Revision { hash: String },
+    /// The file of that path in the folder `left` against the one in `root` (#146), both as they are on disk; never
+    /// edited.
+    Folders { left: PathBuf },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1025,9 +1136,31 @@ pub fn load(request: &DiffRequest) -> DiffDocument {
     doc
 }
 
-/// A file of the working tree, on this computer or another (#13).
-fn read_worktree(path: &Path) -> Option<Vec<u8>> {
-    crate::host::read(path)
+/// What a side has; None when it has no file.
+type SideData = Option<Vec<u8>>;
+/// The same, or why it could not be read.
+type ReadResult<T> = std::result::Result<T, String>;
+
+fn read_version(rev: &str, path: &str, root: &Path) -> ReadResult<SideData> {
+    git::read_blob(rev, path, root).map_err(|e| e.message())
+}
+
+/// Reads both sides at once. A side that could not be read never counts as one without a file (#172).
+fn read_sides(old: impl FnOnce() -> ReadResult<SideData> + Send, new: impl FnOnce() -> ReadResult<SideData>) -> ReadResult<(SideData, SideData)> {
+    let (old, new) = std::thread::scope(|s| {
+        let old = s.spawn(old);
+        let new = new();
+        (old.join().unwrap_or_else(|_| Err(String::new())), new)
+    });
+    Ok((old?, new?))
+}
+
+/// In place of a diff one side of which could not be read, for `why`.
+fn unread(why: &str) -> DiffDocument {
+    let detail = format!("{}\n{why}", l("DiffCode tries again by itself.", "稍后会自动重试。"));
+    let mut doc = DiffDocument::message(l("Could not read the file", "读取文件失败"), detail.trim_end());
+    doc.is_unread = true;
+    doc
 }
 
 fn is_image(path: &str) -> bool {
@@ -1038,16 +1171,23 @@ fn build(request: &DiffRequest) -> DiffDocument {
     let root = &request.root;
     let language = syntax::detect(&request.path);
 
-    let old_data: Option<Vec<u8>>;
-    let new_data: Option<Vec<u8>>;
+    let old_data: SideData;
+    let new_data: SideData;
     let left_title: String;
     let right_title: String;
 
     match &request.source {
         Source::File => {
             let full = request.full_path();
-            let Some(data) = read_worktree(&full) else {
-                return DiffDocument::message(l("File not found", "文件不存在"), request.path.clone());
+            let data = match crate::host::read_or_explain(&full) {
+                Ok(Some(data)) => data,
+                Ok(None) => {
+                    if let Some(commit) = submodule::sides(request).and_then(|sides| sides.1) {
+                        return submodule_alone(&commit, request, String::new());
+                    }
+                    return DiffDocument::message(l("File not found", "文件不存在"), request.path.clone());
+                }
+                Err(why) => return unread(&why),
             };
             if is_image(&request.path) {
                 return DiffDocument::new(TextBuffer::default(), TextBuffer::default(), Vec::new(), &syntax::PLAIN)
@@ -1070,11 +1210,18 @@ fn build(request: &DiffRequest) -> DiffDocument {
         }
         Source::Revision { hash } => {
             let short: String = hash.chars().take(7).collect();
-            let Some(data) = git::blob(hash, &request.path, root) else {
-                return DiffDocument::message(
-                    l("Not in this commit", "这次提交里没有这个文件"),
-                    format!("{} @ {short}", request.path),
-                );
+            let data = match read_version(hash, &request.path, root) {
+                Ok(Some(data)) => data,
+                Ok(None) => {
+                    if let Some(commit) = submodule::sides(request).and_then(|sides| sides.1) {
+                        return submodule_alone(&commit, request, short);
+                    }
+                    return DiffDocument::message(
+                        l("Not in this commit", "这次提交里没有这个文件"),
+                        format!("{} @ {short}", request.path),
+                    );
+                }
+                Err(why) => return unread(&why),
             };
             if is_image(&request.path) {
                 return DiffDocument::new(TextBuffer::default(), TextBuffer::default(), Vec::new(), &syntax::PLAIN)
@@ -1099,11 +1246,13 @@ fn build(request: &DiffRequest) -> DiffDocument {
             let has_old = !matches!(request.kind, Some(ChangeKind::Added) | Some(ChangeKind::Untracked));
             let has_new = request.kind != Some(ChangeKind::Deleted);
             let old_path = request.old_path.as_deref().unwrap_or(&request.path);
-            (old_data, new_data) = std::thread::scope(|s| {
-                let old = s.spawn(|| if has_old { git::blob(base, old_path, root) } else { None });
-                let new = if has_new { read_worktree(&request.full_path()) } else { None };
-                (old.join().unwrap_or(None), new)
-            });
+            (old_data, new_data) = match read_sides(
+                || if has_old { read_version(base, old_path, root) } else { Ok(None) },
+                || if has_new { crate::host::read_or_explain(&request.full_path()) } else { Ok(None) },
+            ) {
+                Ok(sides) => sides,
+                Err(why) => return unread(&why),
+            };
             // A commit compared with is named by its short hash, as in a commit's own diff.
             left_title = if base == EMPTY_TREE {
                 l("Empty", "空")
@@ -1128,11 +1277,13 @@ fn build(request: &DiffRequest) -> DiffDocument {
             let has_old = request.kind != Some(ChangeKind::Added) && base != EMPTY_TREE;
             let has_new = request.kind != Some(ChangeKind::Deleted);
             let old_path = request.old_path.as_deref().unwrap_or(&request.path);
-            (old_data, new_data) = std::thread::scope(|s| {
-                let old = s.spawn(|| if has_old { git::blob(base, old_path, root) } else { None });
-                let new = if has_new { git::blob(INDEX_REV, &request.path, root) } else { None };
-                (old.join().unwrap_or(None), new)
-            });
+            (old_data, new_data) = match read_sides(
+                || if has_old { read_version(base, old_path, root) } else { Ok(None) },
+                || if has_new { read_version(INDEX_REV, &request.path, root) } else { Ok(None) },
+            ) {
+                Ok(sides) => sides,
+                Err(why) => return unread(&why),
+            };
             left_title = if base == EMPTY_TREE { l("Empty", "空") } else { base.clone() };
             right_title = l("Staged", "暂存区");
         }
@@ -1140,16 +1291,28 @@ fn build(request: &DiffRequest) -> DiffDocument {
             let has_old = request.kind != Some(ChangeKind::Added) && parent.is_some();
             let has_new = request.kind != Some(ChangeKind::Deleted);
             let old_path = request.old_path.as_deref().unwrap_or(&request.path);
-            (old_data, new_data) = std::thread::scope(|s| {
-                let old = s.spawn(|| match (has_old, parent) {
-                    (true, Some(p)) => git::blob(p, old_path, root),
-                    _ => None,
-                });
-                let new = if has_new { git::blob(hash, &request.path, root) } else { None };
-                (old.join().unwrap_or(None), new)
-            });
+            (old_data, new_data) = match read_sides(
+                || match (has_old, parent) {
+                    (true, Some(p)) => read_version(p, old_path, root),
+                    _ => Ok(None),
+                },
+                || if has_new { read_version(hash, &request.path, root) } else { Ok(None) },
+            ) {
+                Ok(sides) => sides,
+                Err(why) => return unread(&why),
+            };
             left_title = parent.as_ref().map(|p| p.chars().take(7).collect()).unwrap_or_else(|| l("Empty", "空"));
             right_title = hash.chars().take(7).collect();
+        }
+        Source::Folders { left } => {
+            let read = |folder: &Path, there: bool| if there { folder_comparison::read_or_link(folder, &request.path) } else { None };
+            let (on_left, on_right) = (request.kind != Some(ChangeKind::Added), request.kind != Some(ChangeKind::Deleted));
+            old_data = read(left, on_left);
+            new_data = read(root, on_right);
+            let names = folder_comparison::names(left, root);
+            let missing = || l("Not in this folder", "这个文件夹里没有");
+            left_title = if on_left { names.0 } else { missing() };
+            right_title = if on_right { names.1 } else { missing() };
         }
     }
 
@@ -1159,13 +1322,30 @@ fn build(request: &DiffRequest) -> DiffDocument {
         doc
     };
 
-    if old_data.is_none() && new_data.is_none() {
-        return finish(DiffDocument::message(
-            l("Nothing to show", "没有可显示的内容"),
-            l("The file does not exist on either side.", "文件在两侧都不存在。"),
-        ));
-    }
-    if is_image(&request.path) {
+    let is_submodule = old_data.is_none() && new_data.is_none();
+    let (old_data, new_data) = if is_submodule {
+        // The slash is how git lists a folder it does not look into: a repository in it that is no submodule.
+        if request.path.ends_with('/') {
+            return finish(DiffDocument::message(
+                l("A repository of its own", "独立的仓库"),
+                l(
+                    "This folder is a git repository. What changes in it is not part of this one.",
+                    "这个文件夹本身是一个 git 仓库，里面的改动不算在当前仓库里。",
+                ),
+            ));
+        }
+        let Some(sides) = submodule::sides(request) else {
+            return finish(DiffDocument::message(
+                l("Nothing to show", "没有可显示的内容"),
+                l("The file does not exist on either side.", "文件在两侧都不存在。"),
+            ));
+        };
+        sides
+    } else {
+        (old_data, new_data)
+    };
+    let language = if is_submodule { &syntax::PLAIN } else { language };
+    if is_image(&request.path) && !is_submodule {
         return finish(
             DiffDocument::new(TextBuffer::default(), TextBuffer::default(), Vec::new(), &syntax::PLAIN)
                 .with_content(Content::Image { old: old_data, new: new_data }),
@@ -1186,8 +1366,8 @@ fn build(request: &DiffRequest) -> DiffDocument {
     }
 
     // Decode and highlight both sides in parallel. The working tree side is read so that it can be edited.
-    let worktree_path =
-        if matches!(request.source, Source::Worktree { .. }) && new_data.is_some() { Some(request.full_path()) } else { None };
+    let is_file = matches!(request.source, Source::Worktree { .. }) && new_data.is_some() && !is_submodule;
+    let worktree_path = is_file.then(|| request.full_path());
     let (left, (right, editing), raw_hunks) = std::thread::scope(|s| {
         let left = s.spawn(|| make_buffer(old_data.as_deref(), language));
         let hunks = s.spawn(|| compute_hunks(old_data.as_deref(), new_data.as_deref(), request.ignore_whitespace, &request.root));
@@ -1217,17 +1397,41 @@ fn build(request: &DiffRequest) -> DiffDocument {
     } else if let Some(computed) = raw_hunks {
         computed
     } else {
-        return finish(DiffDocument::message(l("Could not compute diff", "无法计算差异"), request.path.clone()));
+        let mut doc = DiffDocument::message(l("Could not compute diff", "无法计算差异"), request.path.clone());
+        doc.is_unread = true;
+        return finish(doc);
     };
     add_inline_highlights(&mut hunks, left.lines(), right.lines(), request.ignore_whitespace);
 
     let note = note(&hunks, old_data.as_deref(), new_data.as_deref(), request.ignore_whitespace);
     let mut doc = DiffDocument::new(left, right, hunks, language);
     doc.editing = editing;
+    if is_submodule {
+        mark_submodule(&mut doc, request);
+    }
     doc.note = note;
     doc.left_file = SideFile::of(old_data.as_deref());
     doc.right_file = SideFile::of(new_data.as_deref());
     finish(doc)
+}
+
+/// A submodule on its own, as a plain file shows: the commit it is at, or was at in the commit `title` names.
+fn submodule_alone(commit: &[u8], request: &DiffRequest, title: String) -> DiffDocument {
+    let buffer = make_buffer(Some(commit), &syntax::PLAIN);
+    let mut doc = DiffDocument::new(TextBuffer::default(), buffer, Vec::new(), &syntax::PLAIN).plain_file();
+    doc.right_title = title;
+    mark_submodule(&mut doc, request);
+    doc
+}
+
+/// Where a file could be typed in, a submodule says why it cannot.
+fn mark_submodule(doc: &mut DiffDocument, request: &DiffRequest) {
+    doc.is_submodule = true;
+    if !matches!(request.source, Source::Worktree { .. } | Source::File) || doc.right.lines().is_empty() {
+        return;
+    }
+    let reason = l("The commit a submodule is at · read-only", "子模块所在的提交 · 只读");
+    doc.editing = Some(EditInfo { read_only_reason: Some(reason), ..EditInfo::default() });
 }
 
 /// Word-level highlights for the changed lines of each modified hunk (left alone above 200 lines a side).
@@ -1337,8 +1541,10 @@ fn make_buffer(data: Option<&[u8]>, language: &'static LanguageSpec) -> TextBuff
     buffer
 }
 
-/// Line-level hunks via `git diff --no-index` on the exact bytes being displayed, so the
+/// Line-level hunks via `git diff --no-index` on the exact text being displayed, so the
 /// hunks always agree with the text on screen regardless of filters, renames or repo state.
+/// Lines are the same when their text is: how they end shows nowhere, and the repository's own rules, which may have
+/// git turn CRLF into LF, do not reach the scratch files (with them unheeded, every line showed as changed).
 /// `near` is the folder the texts come from: with no git on this computer, a repository inside WSL has its distro's
 /// git compare them (#112). None when git could not compare them.
 pub fn compute_hunks(old: Option<&[u8]>, new: Option<&[u8]>, ignore_whitespace: bool, near: &Path) -> Option<Vec<Hunk>> {
@@ -1391,6 +1597,10 @@ fn compute_hunks_with(
     } else {
         (old, new)
     };
+    let (old, new) = (&*text_codec::with_plain_line_breaks(old), &*text_codec::with_plain_line_breaks(new));
+    if old == new {
+        return Some(Vec::new());
+    }
     let scratch = scratch_directory();
     let id = unique_name();
     let a = format!("{id}.a");
@@ -1410,6 +1620,9 @@ fn compute_hunks_with(
     // DiffCode shows these files as text. The user's own gitattributes still apply to them: without `--text` a rule
     // such as `*.a binary` (in common templates) has git call them binary, and a textconv driver would compare
     // something else than what is shown.
+    // Patience goes by the lines both versions have once. Histogram takes a line for rare that is so in the old one
+    // alone, and matched added code with old code it only looks like (#173); git's default matches brackets and blank
+    // lines across paragraphs more often, and `minimal` takes seconds for some large files.
     let mut args: Vec<String> = [
         "diff",
         "--no-index",
@@ -1418,7 +1631,7 @@ fn compute_hunks_with(
         "--no-textconv",
         "--text",
         "-U0",
-        "--diff-algorithm=histogram",
+        "--diff-algorithm=patience",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1647,6 +1860,156 @@ mod tests {
         // A textconv driver that turns everything into nothing would make any two files the same.
         let textconv = settings("textconv", "* diff=nothing\n", "[diff \"nothing\"]\n\ttextconv = true\n");
         assert_eq!(compute_hunks_with(Some(old), Some(new), false, Path::new("."), &[("GIT_CONFIG_GLOBAL", &textconv)]), expected);
+    }
+
+    /// Added code often repeats lines that the old version has once, as a check for an error. The old code after it was
+    /// taken for changed into the new one, and shown again below as added (#173). The same cases as in the Mac app's
+    /// `LineMatchingTests`.
+    #[test]
+    fn added_code_is_not_taken_for_the_code_after_it() {
+        if !git::is_available() {
+            return;
+        }
+        let old_loop = "int show(int argc)
+{
+	if (argc == 3)
+	{
+		for (i = 1; i <= COUNT; ++i)
+		{
+			ret = part_get(i, FALSE);
+			if (ret != 0)
+				return ret;
+			if (part.type != 0)
+				print(i, part.start);
+		}
+		return 0;
+	}
+}
+";
+        let checked = "int show(int argc)
+{
+	check = argc == 4;
+	if (check || argc == 3)
+	{
+		if (check)
+		{
+			ret = part_check();
+			if (ret != 0)
+				return ret;
+			print(\"checked\");
+		}
+		for (i = 1; i <= COUNT; ++i)
+		{
+			ret = part_get(i, check);
+			if (ret != 0)
+				return ret;
+			if (part.type == 0)
+				continue;
+			print(i, part.start);
+		}
+		return 0;
+	}
+}
+";
+        let address = "url := address(host)
+if ref != \"\" {
+	url += \"?ref=\" + ref
+}
+return url
+";
+        let parsed = "url, err := address(host)
+if err != nil {
+	return nil, err
+}
+if ref != \"\" {
+	url.Set(\"ref\", ref)
+}
+return url, nil
+";
+        for ignore_whitespace in [false, true] {
+            let changes = |old: &str, new: &str| compute_hunks(Some(old.as_bytes()), Some(new.as_bytes()), ignore_whitespace, Path::new("."));
+            // The added block is one change, before the loop. Without its indentation, the last line of the loop is the same.
+            let end = if ignore_whitespace { Hunk::lines(9, 1, 17, 2) } else { Hunk::lines(9, 2, 17, 3) };
+            let expected = vec![Hunk::lines(2, 1, 2, 2), Hunk::lines(4, 0, 5, 7), Hunk::lines(6, 1, 14, 1), end];
+            assert_eq!(changes(old_loop, checked), Some(expected), "{ignore_whitespace}");
+            let expected = vec![Hunk::lines(0, 1, 0, 4), Hunk::lines(2, 1, 5, 1), Hunk::lines(4, 1, 7, 1)];
+            assert_eq!(changes(address, parsed), Some(expected), "{ignore_whitespace}");
+        }
+    }
+
+    /// How lines end is not compared, whatever git is set to: a repository's own rules (`.gitattributes`, a
+    /// `core.autocrlf` of its own) do not reach the scratch files, and then every line of a file with CRLF in the working
+    /// tree and LF in git showed as changed. The same cases as in the Mac app's `LineEndingTests`.
+    #[test]
+    fn how_lines_end_is_no_change_of_them() {
+        if !git::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let utf16 = |text: &str| [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>();
+        let wide = utf16("one\r\nTWO\r\nthree\r\n");
+        let second = vec![Hunk::lines(1, 1, 1, 1)];
+        let cases: [(&[u8], &[u8], Vec<Hunk>); 8] = [
+            (b"one\ntwo\nthree\n", b"one\r\nTWO\r\nthree\r\n", second.clone()),
+            (b"one\r\ntwo\r\nthree\r\n", b"one\nTWO\nthree\n", second.clone()),
+            (b"one\ntwo\nthree\n", &wide, second.clone()),
+            (b"one\ntwo\nthree\n", b"one\r\nTWO\nthree\n", second.clone()),
+            (b"one\ntwo\n", b"one\r\ntwo\r\n", vec![]),
+            (b"one\ntwo", b"one\r\ntwo", vec![]),
+            // A last line that got its line break is a change, and so is a return within a line.
+            (b"one\ntwo", b"one\r\ntwo\r\n", second.clone()),
+            (b"one\ntwo\n", b"one\r\nt\rwo\r\n", second),
+        ];
+        for setting in ["false", "true", "input"] {
+            let config = dir.path().join(setting);
+            std::fs::write(&config, format!("[core]\n\tautocrlf = {setting}\n")).unwrap();
+            let env = [("GIT_CONFIG_GLOBAL", config.to_str().unwrap()), ("GIT_CONFIG_NOSYSTEM", "1")];
+            for (old, new, expected) in &cases {
+                let found = compute_hunks_with(Some(old), Some(new), false, Path::new("."), &env);
+                assert_eq!(found.as_ref(), Some(expected), "autocrlf={setting} {:?} {:?}", String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+            }
+        }
+    }
+
+    /// Where the endings are a change of their own, the titles name them.
+    #[test]
+    fn titles_name_line_endings_that_changed() {
+        if !git::is_available() {
+            return;
+        }
+        let doc = |old: &[u8], new: &[u8], is_worktree: bool| {
+            let side = |d: &[u8]| TextBuffer::new(text_codec::split_lines(&text_codec::decode(d)));
+            let hunks = compute_hunks(Some(old), Some(new), false, Path::new(".")).unwrap();
+            let mut doc = DiffDocument::new(side(old), side(new), hunks, &syntax::PLAIN);
+            (doc.left_title, doc.right_title) = ("HEAD".into(), "now".into());
+            (doc.left_file, doc.right_file) = (SideFile::of(Some(old)), SideFile::of(Some(new)));
+            doc.editing = is_worktree.then(EditInfo::default);
+            doc
+        };
+        let (lf, crlf) = (&b"one\ntwo\nthree\n"[..], &b"one\r\nTWO\r\nthree\r\n"[..]);
+        let plain = ("HEAD".to_string(), "now".to_string());
+        let named = ("HEAD · LF".to_string(), "now · CRLF".to_string());
+        // Two versions git keeps: they differ as they are.
+        assert_eq!(doc(lf, crlf, false).titles(|| unreachable!()), named);
+        assert_eq!(doc(lf, b"one\nTWO\nthree\n", false).titles(|| unreachable!()), plain);
+        // The working tree: git counts one line when it turns CRLF into LF itself, and all of them when it does not.
+        assert_eq!(doc(lf, crlf, true).titles(|| Some((1, 1))), plain);
+        assert_eq!(doc(lf, crlf, true).titles(|| None), plain);
+        assert_eq!(doc(lf, crlf, true).titles(|| Some((3, 3))), named);
+        // More than differ here, but not all: a count from before the last change was taken back.
+        assert_eq!(doc(lf, crlf, true).titles(|| Some((2, 2))), plain);
+        // Written anew: only its blank line is the same, and CRLF is git's doing.
+        assert_eq!(doc(b"one\n\ntwo\nthree\n", b"1\r\n\r\n2\r\n3\r\n", true).titles(|| Some((4, 4))), plain);
+        // A line typed since git counted.
+        assert_eq!(doc(lf, b"one\r\nTWO\r\nthree\r\nfour\r\n", true).titles(|| Some((3, 3))), named);
+        // A last line without a line break is the same to git.
+        let (lf_open, crlf_open) = (&b"one\ntwo\nthree"[..], &b"one\r\nTWO\r\nthree"[..]);
+        assert_eq!(doc(lf_open, crlf_open, true).titles(|| Some((2, 2))), named);
+        assert_eq!(doc(lf_open, crlf_open, true).titles(|| Some((1, 1))), plain);
+        // Only some lines end otherwise.
+        let mixed = &b"one\r\ntwo\nthree\n"[..];
+        assert_eq!(doc(lf, mixed, true).titles(|| Some((1, 1))), (named.0, format!("now · {}", LineBreak::Mixed.name())));
+        assert_eq!(doc(lf, mixed, true).titles(|| Some((0, 0))), plain);
     }
 
     #[test]

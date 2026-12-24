@@ -43,6 +43,11 @@ pub struct Listener {
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
+        // Nothing is done about it, and it comes of our own scrolling too: a drag held past the terminal's edge scrolls
+        // in every frame, and a wake for each would bring the next frame at once, without end (#137).
+        if matches!(event, TermEvent::MouseCursorDirty) {
+            return;
+        }
         let _ = self.tx.send((self.id, event));
         if let Some(wake) = &self.waker {
             wake();
@@ -139,7 +144,7 @@ impl Shell {
             let mut args = crate::core::ssh::config_arguments();
             args.push("-t".into());
             args.extend(at.target.arguments());
-            args.push(format!("cd -- {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", crate::core::ssh::quote(&at.path)));
+            args.push(crate::core::ssh::terminal_command(&at));
             return Shell { program: crate::core::ssh::program().to_string_lossy().into_owned(), args, kind: ShellKind::Posix };
         }
         match crate::core::wsl::location(directory) {
@@ -389,6 +394,18 @@ pub struct Session {
     /// The shell that comes after a script as a child of what ran it (#121), by its process's name: it is no program the
     /// shell is busy with.
     pub then: Option<String>,
+    /// What runs the script goes by that name too: until the script is over, it is the program running.
+    pub then_once_over: bool,
+    /// Which script of the project the tab was opened for: run again, it takes the place of a run that is over (#153).
+    pub script: Option<String>,
+    /// That script is over: what ran it gave the terminal a title that says so.
+    script_is_over: bool,
+    /// Something was typed since then.
+    used_since: Cell<bool>,
+    /// Ctrl+C was typed.
+    interrupted: Cell<bool>,
+    /// What the notification of a finished command goes by (#134).
+    pub watch: crate::app::command_watch::CommandWatch,
     notifier: Option<Notifier>,
     listener: Listener,
     started_at: Instant,
@@ -435,6 +452,12 @@ impl Session {
             mouse_cell: None,
             raw_args: false,
             then: None,
+            then_once_over: false,
+            script: None,
+            script_is_over: false,
+            used_since: Cell::new(false),
+            interrupted: Cell::new(false),
+            watch: Default::default(),
             notifier: None,
             listener,
             started_at: Instant::now(),
@@ -475,6 +498,41 @@ impl Session {
         let mut activity = self.activity.get();
         activity.poke(Instant::now());
         self.activity.set(activity);
+    }
+
+    /// The program gave the terminal a title.
+    pub fn set_title(&mut self, title: String) {
+        // Windows puts words of its own around it ("Administrator:", the program the command prompt runs next).
+        if self.script.is_some() && title.contains(crate::core::script::OVER_TITLE) {
+            self.script_is_over = true;
+            self.title.clear();
+        } else {
+            self.title = title;
+        }
+    }
+
+    /// Whether the program running, `name`, is only the shell that came after the script.
+    pub fn is_shell_after(&self, name: &str) -> bool {
+        (self.script_is_over || !self.then_once_over) && self.then.as_ref().is_some_and(|then| then.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether the script it was opened for may run here again (#153): the last run is over, and nothing else goes on in
+    /// the terminal. Where that is out of sight, only one nothing was typed in since will do.
+    pub fn can_run_again(&self) -> bool {
+        if self.has_ended {
+            return true;
+        }
+        if !self.script_is_over {
+            // PowerShell and the command prompt drop the rest of the line at Ctrl+C, the word that the script is over with it.
+            return cfg!(windows) && self.shell.kind != ShellKind::Posix && self.interrupted.get() && !self.is_busy;
+        }
+        if crate::core::wsl::location(&self.directory).is_some() || crate::core::ssh::location(&self.directory).is_some() {
+            return !self.used_since.get();
+        }
+        // The programs of Git Bash and its like (vim, say) are to Windows no children of the shell.
+        let shell = self.then.clone().unwrap_or_else(|| self.shell.name());
+        let hidden = cfg!(windows) && ["bash", "sh", "zsh", "fish"].iter().any(|s| shell.eq_ignore_ascii_case(s));
+        !self.is_busy && !(hidden && self.used_since.get())
     }
 
     pub fn display_title(&self) -> &str {
@@ -563,6 +621,11 @@ impl Session {
         self.feed(format!("{text}\r\n").as_bytes());
     }
 
+    /// When the shell was started.
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
     /// The shell exited. True when the pane should close; false when it failed to start and stays up to say so.
     pub fn exited(&mut self, success: bool) -> bool {
         if self.has_ended {
@@ -607,6 +670,9 @@ impl Session {
             }
             term.selection = None;
         }
+        let bytes: Vec<u8> = bytes.into();
+        self.used_since.set(self.used_since.get() || self.script_is_over);
+        self.interrupted.set(self.interrupted.get() || bytes == [3]);
         self.write(bytes);
     }
 
@@ -696,7 +762,12 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
 ///
 /// A distro's shell (`wsl.exe`) never counts as busy: under it are only WSL's own processes (a second `wsl.exe`, then
 /// `wslhost.exe`), and what runs inside the distro is no Windows process at all.
-pub fn foreground_among(processes: &[(u32, u32, String)], shell: u32) -> Option<String> {
+///
+/// Git Bash is two processes: `bin\bash.exe` only starts the shell, `usr\bin\bash.exe`, and waits for it.
+///
+/// `born` tells when a process started, where a process keeps the id of a parent that has gone and another process may go
+/// by that id since: what is older than its parent is no child of it.
+pub fn foreground_among(processes: &[(u32, u32, String)], shell: u32, born: &dyn Fn(u32) -> Option<u64>) -> Option<String> {
     let is_wsl = processes.iter().any(|(pid, _, name)| *pid == shell && name.eq_ignore_ascii_case("wsl.exe"));
     if is_wsl {
         return None;
@@ -706,6 +777,16 @@ pub fn foreground_among(processes: &[(u32, u32, String)], shell: u32) -> Option<
         let n = name.to_ascii_lowercase();
         n == "conhost.exe" || n == "openconsole.exe" || n == "wslhost.exe"
     };
+    let is_child = |pid: u32, parent: u32| match (born(pid), born(parent)) {
+        (Some(child), Some(parent)) => child >= parent,
+        _ => true,
+    };
+    let bash = |pid: u32| processes.iter().any(|(p, _, name)| *p == pid && (name.eq_ignore_ascii_case("bash.exe") || name.eq_ignore_ascii_case("sh.exe")));
+    let mut below = processes.iter().filter(|(pid, parent, name)| *parent == shell && !host(name) && is_child(*pid, shell)).map(|(pid, ..)| *pid);
+    let shell = match (below.next(), below.next()) {
+        (Some(only), None) if bash(shell) && bash(only) => only,
+        _ => shell,
+    };
     let mut best: Option<(usize, usize)> = None;
     let mut level: Vec<u32> = vec![shell];
     let mut depth = 0;
@@ -714,7 +795,7 @@ pub fn foreground_among(processes: &[(u32, u32, String)], shell: u32) -> Option<
         depth += 1;
         let mut next = Vec::new();
         for (i, (pid, parent, name)) in processes.iter().enumerate() {
-            if level.contains(parent) && !host(name) && seen.insert(*pid) {
+            if level.contains(parent) && !host(name) && is_child(*pid, *parent) && seen.insert(*pid) {
                 next.push(*pid);
                 if best.is_none_or(|(d, j)| depth > d || (depth == d && i > j)) {
                     best = Some((depth, i));
@@ -1009,10 +1090,15 @@ mod tests {
         assert_eq!(&shell.args[n - 5..n - 1], ["-t", "-p", "2222", "me@server"]);
         assert_eq!(shell.args[n - 1], "cd -- '/srv/my app/src' 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l");
         assert_eq!(shell.name(), "me@server");
+        // One that runs Windows (#168): a line for its command prompt, which starts Git Bash; the rest is the same.
+        let shell = Shell::for_directory(Path::new("ssh://me@pc/D:/my app"));
+        assert_eq!((shell.kind, shell.name().as_str()), (ShellKind::Posix, "me@pc"));
+        assert!(shell.args.last().unwrap().contains("& cd /d \"D:\\my app\" & "), "{:?}", shell.args);
     }
 
     #[test]
     fn foreground_is_the_deepest_child() {
+        let foreground_among = |list: &[(u32, u32, String)], shell| super::foreground_among(list, shell, &|_| None);
         let p = |pid: u32, parent: u32, name: &str| (pid, parent, name.to_string());
         let list = vec![p(10, 1, "pwsh.exe"), p(11, 1, "conhost.exe"), p(20, 10, "node.exe"), p(30, 20, "git.exe"), p(31, 10, "OpenConsole.exe")];
         assert_eq!(foreground_among(&list, 10).as_deref(), Some("git"));
@@ -1025,6 +1111,18 @@ mod tests {
         let mut from_pwsh = vec![p(5, 1, "pwsh.exe")];
         from_pwsh.extend(list.iter().map(|(pid, parent, name)| (*pid, if *parent == 1 { 5 } else { *parent }, name.clone())));
         assert_eq!(foreground_among(&from_pwsh, 5).as_deref(), Some("wsl"), "wsl run from PowerShell");
+        // Git Bash at its prompt, with a program of Windows', and with a script.
+        let mut list = vec![p(10, 1, "bash.exe"), p(20, 10, "bash.exe"), p(30, 20, "bash.exe"), p(40, 30, "PING.EXE")];
+        assert_eq!(foreground_among(&list[..2], 10), None);
+        assert_eq!(foreground_among(&list, 10).as_deref(), Some("PING"));
+        assert_eq!(foreground_among(&list[..3], 10).as_deref(), Some("bash"));
+        list[0].2 = "pwsh.exe".into();
+        assert_eq!(foreground_among(&list[..2], 10).as_deref(), Some("bash"), "bash run from PowerShell");
+        // Its parent has gone, and the shell has that id now: older than the shell, it is no child of it.
+        let list = vec![p(10, 1, "pwsh.exe"), p(20, 10, "browser.exe"), p(30, 20, "browser.exe"), p(40, 10, "node.exe")];
+        let born = |pid: u32| Some(if pid == 20 || pid == 30 { 5 } else { u64::from(pid) });
+        assert_eq!(super::foreground_among(&list, 10, &born).as_deref(), Some("node"));
+        assert_eq!(super::foreground_among(&list[..3], 10, &born), None);
     }
 
     #[test]
@@ -1186,6 +1284,34 @@ mod tests {
         s.feed("line\r\n".repeat(60).as_bytes());
         s.set_cursor_shape(CursorShape::Beam);
         assert!(s.term.lock().grid().history_size() > 30);
+    }
+
+    /// A drag held past the terminal's edge scrolls in every frame: a wake for each would bring the next at once, and
+    /// on Windows the button coming up would never have its turn (#137).
+    #[test]
+    fn scrolling_does_not_wake_the_window() {
+        let (tx, rx) = mpsc::channel();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = wakes.clone();
+        let waker: Waker = Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let s = Session::new(1, None, std::env::temp_dir(), tx, Some(waker));
+        s.feed("line\r\n".repeat(60).as_bytes());
+        let before = wakes.load(std::sync::atomic::Ordering::SeqCst);
+        while rx.try_recv().is_ok() {}
+        // Into the history, on past its top where nothing moves, and back.
+        for lines in [1, 1, 500, 1, 1, -1, -500, -1] {
+            s.scroll(lines);
+        }
+        assert_eq!(s.term.lock().grid().display_offset(), 0);
+        s.scroll(3);
+        assert_eq!(s.term.lock().grid().display_offset(), 3);
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), before);
+        assert!(rx.try_recv().is_err());
+        // What the program does still wakes it.
+        s.feed(b"\x07");
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), before + 1);
     }
 
     #[test]

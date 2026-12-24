@@ -187,9 +187,69 @@ enum DebugHooks {
         return find(content)
     }
 
+    private static func pasteText(_ argument: String, store: AppStore) {
+        let halves = argument.split(separator: "|", maxSplits: 1).map(String.init)
+        guard halves.count == 2, let canvas = store.viewer.container?.canvas,
+              let text = try? String(contentsOfFile: halves[1], encoding: .utf8) else { return }
+        let board = NSPasteboard(name: NSPasteboard.Name("app.dif.tests"))
+        board.clearContents()
+        board.setString(text, forType: .string)
+        canvas.pasteboard = board
+        canvas.takeSide(halves[0] == "left" ? .left : .right)
+        let revision = store.viewer.diffRevision
+        let started = CACurrentMediaTime()
+        canvas.paste(nil)
+        canvas.flush()
+        CATransaction.flush()
+        let pasted = CACurrentMediaTime()
+        // The gaps between the ticks of a quick timer are what the main thread was busy with.
+        var last = pasted, longest = 0.0
+        let timer = Timer(timeInterval: 0.002, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                let now = CACurrentMediaTime()
+                longest = max(longest, now - last)
+                last = now
+                let compared = store.viewer.diffRevision > revision
+                guard compared || now - pasted > 5 else { return }
+                pasteTimer?.invalidate()
+                pasteTimer = nil
+                FileHandle.standardError.write(Data(String(format: "textpaste %@: paste %.1f ms, longest hold-up after it %.1f ms, %@ after %.0f ms\n",
+                    halves[0], (pasted - started) * 1000, longest * 1000, compared ? "compared" : "NOT compared", (now - started) * 1000).utf8))
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pasteTimer = timer
+    }
+
+    private static var pasteTimer: Timer?
+
+    /// "stalls:40": from here on, each time the main thread was busy for that many milliseconds or longer, how long and
+    /// after which action.
+    private static func reportStalls(over least: Double) {
+        let began = CACurrentMediaTime()
+        var last = began
+        stallTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.002, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                let now = CACurrentMediaTime()
+                if (now - last) * 1000 >= least {
+                    FileHandle.standardError.write(Data(String(format: "stall %.0f ms at %.2f s after %@\n",
+                                                               (now - last) * 1000, now - began, lastAction).utf8))
+                }
+                last = now
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        stallTimer = timer
+    }
+
+    private static var stallTimer: Timer?
+    private static var lastAction = ""
+
     private static func perform(_ action: String, store: AppStore) {
         let parts = action.split(separator: ":", maxSplits: 1).map(String.init)
         let argument = parts.count > 1 ? parts[1] : ""
+        if stallTimer != nil { lastAction = action }
         switch parts[0] {
         case "unified": if !store.settings.unified { store.viewer.toggleUnified() }
         case "split": if store.settings.unified { store.viewer.toggleUnified() }
@@ -210,6 +270,46 @@ enum DebugHooks {
         case "folderwindow":
             // "folderwindow:/path": as `diffcode /path` opens it (#27).
             (NSApp.delegate as? AppDelegate)?.openFolderWindow(URL(fileURLWithPath: argument))
+        case "comparetext":
+            // File ▸ Compare Text… (#135); `inwindow:1` then takes later actions to its window.
+            store.presentTextComparison()
+        case "comparefolders":
+            // "comparefolders:/a|/b": File ▸ Compare Folders… with both picked (#146); `inwindow:1` then takes later actions
+            // to its window. Without an argument the window stays empty.
+            let compared = (NSApp.delegate as? AppDelegate)?.openFolderComparison()
+            let picked = argument.split(separator: "|").map { URL(fileURLWithPath: String($0)) }
+            if picked.count > 0 { compared?.setComparedFolder(picked[0], .left) }
+            if picked.count > 1 { compared?.setComparedFolder(picked[1], .right) }
+        case "folderpick":
+            // "folderpick:path": the file's row, as a click on it.
+            store.folders?.selectedID = ChangeRow.fileID(argument)
+        case "folderignored": store.toggleIgnoredInFolders()
+        case "folderstate":
+            let folders = store.folders, outcome = folders?.outcome
+            FileHandle.standardError.write(Data("""
+                folders: comparing=\(folders?.isComparing ?? false) changes=\(outcome?.changes.count ?? -1) same=\(outcome?.same ?? -1) \
+                ignored=\(outcome?.ignored ?? -1) picked=\(folders?.selectedID ?? "-") hunks=\(store.viewer.hunkCount) \
+                titles=\(store.viewer.document?.leftTitle ?? "-")|\(store.viewer.document?.rightTitle ?? "-")\n
+                """.utf8))
+        case "textload":
+            // "textload:left|/path": a file dropped on that side.
+            let halves = argument.split(separator: "|", maxSplits: 1).map(String.init)
+            if halves.count == 2 { store.readText(URL(fileURLWithPath: halves[1]), on: halves[0] == "left" ? .left : .right) }
+        case "textpaste":
+            // "textpaste:left|/path": what the file holds, pasted into that side from a pasteboard of the tests' own;
+            // prints how long the window was held up and when the differences were there.
+            pasteText(argument, store: store)
+        case "textswap": store.swapTexts()
+        case "textclear": store.clearTexts()
+        case "textstate":
+            let viewer = store.viewer, doc = viewer.document, canvas = viewer.container?.canvas
+            FileHandle.standardError.write(Data("""
+                texts: titles=\(viewer.textTitles) lines=\(doc?.left.lines.count ?? 0),\(doc?.right.lines.count ?? 0) \
+                hunks=\(viewer.hunkCount) focused=\(viewer.focusedHunk.map(String.init) ?? "-") side=\(canvas?.editSide == .left ? "left" : "right") \
+                caret=\(canvas?.editSelection.map { "\($0.head.row + 1):\($0.head.column)" } ?? "-") note=\(doc?.note ?? "-") \
+                key=\(store.window?.isKeyWindow == true) responder=\(store.window?.firstResponder.map { String(describing: type(of: $0)) } ?? "-") toast=\(store.toast ?? "-")
+
+                """.utf8))
         case "openurl":
             // "openurl:diffcode://open/<id>": a link, as the `diffcode` command hands one over.
             if let url = URL(string: argument) { (NSApp.delegate as? AppDelegate)?.application(NSApp, open: [url]) }
@@ -596,7 +696,7 @@ enum DebugHooks {
             // The project tabs in the row (#64), the one on screen marked.
             let active = store.activeTab
             let row = store.shownTabs.map { ($0.key == active ? "*" : "") + URL(fileURLWithPath: $0.key).lastPathComponent }
-            FileHandle.standardError.write(Data("projecttabs: uses=\(store.usesTabs) \(row.joined(separator: " "))\n".utf8))
+            FileHandle.standardError.write(Data("projecttabs: uses=\(store.usesTabs) rail=\(store.usesRail) \(row.joined(separator: " "))\n".utf8))
         case "tabs":
             // The tab list as the panel shows it, the shown tab marked, and how big the shown terminal is.
             let manager = store.terminals
@@ -635,7 +735,14 @@ enum DebugHooks {
             if halves.count > 1 { store.setMessageRequirements(halves[1]) } else { store.setMessageStyle(Settings.MessageStyle(rawValue: argument) ?? .recent) }
         case "aireview": store.reviewLastCommit()
         case "aistate":
-            let target = store.messageGeneration.map { "\($0.target)" } ?? "-"
+            let running = store.messageGenerations.map { target, generation -> String in
+                let status = "[\(generation.status(at: Date())) | \(generation.progress.line ?? "-")]"
+                switch target {
+                case .project(let id): return (store.project(id)?.name ?? "?") + status
+                case .group(let folder): return (folder as NSString).lastPathComponent + status
+                }
+            }
+            let target = running.isEmpty ? "-" : running.sorted().joined(separator: ",")
             FileHandle.standardError.write(Data("ai: command=\(store.settings.aiCommand ?? "-") tool=\(store.settings.aiTool?.name ?? "-") hasKey=\(store.settings.aiHasKey) generating=\(target) message=\((store.groupInView.map { store.groupMessage($0) } ?? store.currentProject?.commitMessage ?? "").debugDescription) toast=\(store.toast ?? "-") dialog=\(store.dialog?.title ?? "-") output=\((store.dialog?.output ?? "").prefix(200).debugDescription) terminals=\(store.terminals.sessions.count)\n".utf8))
         case "termpixels":
             // "termpixels[:/abs/out.png]": the focused terminal's layer scale and where each view up the chain lands
@@ -721,6 +828,7 @@ enum DebugHooks {
             let clip = scroll.contentView.bounds
             FileHandle.standardError.write(Data(("scrollat y=\(clip.origin.y) visible=\(clip.height) " +
                 "content=\(scroll.documentView?.frame.height ?? -1) flipped=\(scroll.documentView?.isFlipped ?? false)\n").utf8))
+        case "stalls": reportStalls(over: Double(argument) ?? 40)
         case "scrollbench":
             // "scrollbench:x,y": scrolls the scroll view under x,y (window points from the top-left) down and back up
             // 8 points at a time, drawing each step, and prints how long the steps took.
@@ -759,6 +867,7 @@ enum DebugHooks {
             guard v.count == 4, let window = store.window, let content = window.contentView else { break }
             WheelBurst.start(window: window, content: content, x: v[0], y: v[1], count: Int(v[2]), points: v[3])
         case "hidewindow": store.window?.orderOut(nil)
+        case "hideapp": NSApp.hide(nil)
         case "showwindow": store.window?.makeKeyAndOrderFront(nil)
         case "termscreen":
             // The focused terminal's screen as the program drew it, and the modes that decide what the wheel does.
@@ -795,11 +904,14 @@ enum DebugHooks {
             guard let project = store.currentProject else { break }
             if argument.isEmpty { store.renameCurrentProject() } else { store.setDisplayName(argument == "-" ? "" : argument, of: project) }
         case "scripts":
-            // "scripts" opens the current project's scripts (#121); "scripts:Name=command" adds one, "scripts:run Name" runs
-            // it, "scripts:file" clicks ▶ beside the first line of the file on screen; "scriptstate" lists what there is.
+            // "scripts" opens the current project's scripts (#121); "scripts:Name=command" adds one ("scripts:*Name=command"
+            // for every project), "scripts:run Name" runs it, "scripts:add" asks for a new one, "scripts:file" clicks ▶ beside the first line of the file on screen; "scriptstate" lists what there is.
             guard let project = store.currentProject else { break }
             if argument.isEmpty {
                 store.editScripts(of: project)
+            } else if argument == "add" {
+                store.editScripts(of: project)
+                store.answerDialogAlternate()
             } else if argument == "file" {
                 guard let canvas = store.viewer.container?.canvas, let rect = canvas.runRect, let content = store.window?.contentView else { break }
                 let point = content.convert(CGPoint(x: rect.midX, y: rect.midY), from: canvas)
@@ -807,13 +919,30 @@ enum DebugHooks {
             } else if argument.hasPrefix("run ") {
                 store.scripts(of: project).first { $0.name == argument.dropFirst(4) }.map { store.runScript($0, in: project) }
             } else if let equals = argument.firstIndex(of: "=") {
-                let script = ProjectScript(name: String(argument[..<equals]), command: String(argument[argument.index(after: equals)...]))
-                store.settings.projectScripts[store.scriptsOwner(of: project), default: []].append(script)
+                let everyones = argument.hasPrefix("*")
+                let script = ProjectScript(name: String(argument[..<equals].dropFirst(everyones ? 1 : 0)),
+                                           command: String(argument[argument.index(after: equals)...]))
+                if everyones {
+                    store.settings.globalScripts.append(script)
+                } else {
+                    store.settings.projectScripts[store.scriptsOwner(of: project), default: []].append(script)
+                }
             }
         case "scriptstate":
             let owners = store.settings.projectScripts.map { "\($0.key): \($0.value.map { "\($0.name)=\($0.command)" })" }
             let run = store.viewer.container?.canvas.runRect.map { "\(Int($0.minX)),\(Int($0.minY))" } ?? "-"
-            FileHandle.standardError.write(Data("scripts: \(owners) project=\(store.currentProject.map(store.scripts(of:))?.map(\.name) ?? []) ▶=\(run) file=\(store.viewer.request?.path ?? "-")\n".utf8))
+            FileHandle.standardError.write(Data("scripts: \(owners) every project: \(store.settings.globalScripts.map(\.name)) project=\(store.currentProject.map(store.scripts(of:))?.map(\.name) ?? []) ▶=\(run) file=\(store.viewer.request?.path ?? "-")\n".utf8))
+        case "notify":
+            // "notify:on" and "notify:off" set the switch without asking the system, "notify:refused" shows it as refused,
+            // "notify:print" prints the notes in place of posting them (#134).
+            switch argument {
+            case "refused": CommandNotifier.shared.isRefused = true
+            case "print":
+                CommandNotifier.shared.deliver = { FileHandle.standardError.write(Data("note: \($0.title) | \($0.body)\n".utf8)) }
+            default:
+                store.settings.notifyCommandEnd = argument == "on"
+                store.terminals.updatePolling()
+            }
         case "rowterminal":
             // "rowterminal:api": Open Terminal Here in the menu of the project or the folder group of that name (#121).
             if let project = store.projects.first(where: { $0.name == argument }) {
@@ -851,7 +980,7 @@ enum DebugHooks {
             }
         case "groupall":
             // Every row of the group's list selected, as ⌘A there does.
-            if let folder = store.groupInView { store.groupSelectedIDs = Set(store.groupRows(store.groupMembers(folder)).map(\.id)) }
+            if let folder = store.groupInView { store.groupSelectedIDs = Set(store.groupListing(store.groupMembers(folder)).rows.map(\.id)) }
         case "grouprollback":
             // Rollback… on the group's selection: one question for every repository in it (answer with dialogok).
             store.rollbackInGroup(store.groupSelectedFiles())
@@ -866,8 +995,10 @@ enum DebugHooks {
                 break
             }
             let members = store.groupMembers(folder)
-            let rows = store.groupRows(members)
-            let ticks = store.groupInclusions(rows, members: members)
+            let listing = store.groupListing(members)
+            let rows = listing.rows
+            let projects = store.groupInView.map(store.groupProjects) ?? []
+            let ticks = Dictionary(rows.map { ($0.id, store.groupInclusion($0, members: projects, listing)) }, uniquingKeysWith: { first, _ in first })
             let lines = rows.map { row -> String in
                 let tick = ticks[row.id] == .on ? "[x]" : (ticks[row.id] == .mixed ? "[-]" : "[ ]")
                 let label: String
@@ -1210,6 +1341,9 @@ enum DebugHooks {
             FileHandle.standardError.write(Data("blocks: folded=[\(blocks)] folds=[\(folds)] bars=\(bars) caret=\(canvas?.editSelection.map { "\($0.head.row + 1):\($0.head.column)" } ?? "-")\n".utf8))
         // Git graph
         case "graph": store.toggleGitGraph()
+        case "graphpin": if argument.isEmpty || store.graphVisible != (argument == "on") { store.toggleGraph() } // "graphpin:on|off" (#165)
+        case "graphfold": store.setGraphFolded(argument != "off") // "graphfold:on|off"
+        case "treetab": store.setTreeInList(argument != "off") // "treetab:on|off" (#167)
         case "graphshow": if store.popup != .gitGraph { store.toggleGitGraph() } // opens it unless it is open already
         case "graphmax":
             // "graphmax:on" / "graphmax:off", as the dropdown's Maximize / Restore button; "graphmax" toggles.
@@ -1465,6 +1599,11 @@ enum DebugHooks {
                 "\(project.key) remote=\(project.isRemote) loaded=\(project.hasLoaded) error=\(project.errorMessage ?? "-") branch=\(project.status.branch ?? "-") changes=\(project.changes.map { "\($0.kind.letter) \($0.path)\($0.additions.map { " +\($0)" } ?? "")" })"
             }
             FileHandle.standardError.write(Data(("ssh: selected=\(store.currentProject?.key ?? "-") viewer=\(describeViewer(store)) readOnly=\(store.viewer.document?.editing?.readOnlyReason ?? "-")\n" + lines.joined(separator: "\n") + "\n").utf8))
+        case "insight":
+            // The window counts as in front though others cover it: the repositories over SSH are looked at as often as
+            // they are then.
+            store.countsAsInFront = true
+            store.visibilityChanged()
         case "comparepick": store.showComparePicker()
         case "endcompare": store.endComparison()
         case "comparecommits":
@@ -1485,9 +1624,14 @@ enum DebugHooks {
                 FileHandle.standardError.write(Data("compare: target=\(comparison?.target ?? "-") title=\(comparison?.title ?? "-") base=\(comparison?.base.prefix(7) ?? "-") head=\(comparison?.head?.prefix(7) ?? "worktree") fork=\(comparison?.forkPoint ?? false) loading=\(project.isLoadingCompare) error=\(project.compareError ?? "-") files=\(files) selected=\(project.compareSelectedID ?? "-") viewer=\(describeViewer(store)) revert=\(store.viewer.canRevertHunks)\n".utf8))
             }
         case "quickstate":
-            FileHandle.standardError.write(Data("quick: scope=\(store.quickOpen.scope) query=\(store.quickOpen.query.debugDescription) items=\(store.quickOpen.items.prefix(12).map(\.id)) selected=\(store.quickOpen.selected)\n".utf8))
+            FileHandle.standardError.write(Data("quick: scope=\(store.quickOpen.scope) query=\(store.quickOpen.query.debugDescription) items=\(store.quickOpen.items.prefix(12).map(\.id)) selected=\(store.quickOpen.selected) merge=\(store.quickOpen.mergeOptions.arguments)\n".utf8))
         case "quicktype": store.quickOpen.query = argument
         case "quickpick": store.quickOpen.activate(Int(argument))
+        case "mergeoptions":
+            // "mergeoptions:squash,nocommit,noff": Git ▸ Merge…'s boxes (#133); "mergeoptions:" clears them.
+            let names = Set(argument.split(separator: ",").map(String.init))
+            store.quickOpen.mergeOptions = Git.MergeOptions(noFastForward: names.contains("noff"), squash: names.contains("squash"),
+                                                            noCommit: names.contains("nocommit"))
         // Dialogs
         case "newworktree":
             // New Worktree… from the selected repository's menu (#104).
@@ -1508,6 +1652,9 @@ enum DebugHooks {
             store.answerDialogItemAction(item: v.first ?? 0, action: v.count > 1 ? v[1] : 0)
         case "remotes": store.manageRemotes()
         case "dialogalt": store.answerDialogAlternate()
+        // The branch a push goes to or a pull comes from (#143): its button, and the pull's dialog.
+        case "dialogtarget": store.changeDialogTarget()
+        case "pulldialog": store.askToPull()
         case "dialogchoice": store.pickDialogChoice(Int(argument) ?? 0)
         case "dialogtoggle": store.toggleDialogOption()
         case "dialogstate":
@@ -1652,7 +1799,7 @@ enum DebugHooks {
         case "conflictstate":
             let viewer = store.viewer
             let blocks = ConflictBlock.find(in: viewer.document?.right.lines ?? [])
-            FileHandle.standardError.write(Data("conflict: shows=\(viewer.showsConflicts) count=\(viewer.conflictCount) blocks=\(blocks.map { "\($0.start)-\($0.end)" }) left=\(viewer.document?.leftTitle ?? "-") right=\(viewer.document?.rightTitle ?? "-") viewer=\(describeViewer(store)) dirty=\(viewer.isDirty)\n".utf8))
+            FileHandle.standardError.write(Data("conflict: shows=\(viewer.showsConflicts) staged=\(viewer.showsStagedConflicts) reverts=\(viewer.canRevertHunks) count=\(viewer.conflictCount) blocks=\(blocks.map { "\($0.start)-\($0.end)" }) left=\(viewer.document?.leftTitle ?? "-") right=\(viewer.document?.rightTitle ?? "-") viewer=\(describeViewer(store)) dirty=\(viewer.isDirty)\n".utf8))
         case "autofetchnow": store.autoFetcher.runDue(force: true)
         case "refreshnow": store.currentProject?.refresh() // as a visible window does on a file event
         case "autofetchstate":
@@ -1745,7 +1892,8 @@ enum DebugHooks {
                 MainActor.assumeIsolated {
                     guard let menu else { return }
                     if let token = observer.token { NotificationCenter.default.removeObserver(token) }
-                    let titles = menu.items.map { $0.isSeparatorItem ? "—" : $0.title }
+                    menu.update()
+                    let titles = menu.items.map { $0.isSeparatorItem ? "—" : $0.title + ($0.isEnabled ? "" : " (off)") }
                     FileHandle.standardError.write(Data("menu: \(titles)\n".utf8))
                     for item in menu.items {
                         guard let submenu = item.submenu else { continue }
@@ -1996,6 +2144,7 @@ enum DebugHooks {
         case .commit(let hash, let parent): source = "commit(\(hash.prefix(7))<-\(parent?.prefix(7) ?? "root"))"
         case .staged(let base): source = "staged(\(base.prefix(7)))"
         case .revision(let hash): source = "revision(\(hash.prefix(7)))"
+        case .folders(let left): source = "folders(\(left.lastPathComponent))"
         }
         let doc = store.viewer.document
         return "\(request.path) \(source) \(doc?.leftTitle ?? "")→\(doc?.rightTitle ?? "") hunks=\(store.viewer.hunkCount)"

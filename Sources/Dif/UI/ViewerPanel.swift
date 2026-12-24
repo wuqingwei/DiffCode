@@ -40,8 +40,8 @@ struct ViewerPanel: View {
         VStack(spacing: 0) {
             ViewerHeader(project: project)
             Rectangle().fill(Color.difHairline).frame(height: 1)
-            if viewer.showsConflicts, let request = viewer.request, let project, request.root == project.url {
-                ConflictBar(project: project, path: request.path)
+            if viewer.showsConflicts || viewer.showsStagedConflicts, let request = viewer.request, let project, request.root == project.url {
+                ConflictBar(project: project, request: request)
             }
             if viewer.findVisible { FindBar() }
             GeometryReader { geometry in
@@ -52,7 +52,7 @@ struct ViewerPanel: View {
                 ZStack(alignment: .topLeading) {
                     VStack(spacing: 0) {
                         if let doc = viewer.document, case .text = doc.content, !doc.isPlainFile, mode != .rendered {
-                            PaneTitles(left: doc.leftTitle, right: doc.rightTitle, unified: store.settings.unified, dividerX: viewer.dividerX)
+                            DocumentTitles(document: doc)
                         }
                         ZStack {
                             // Always mounted, so switching between a diff and an image never rebuilds the canvas.
@@ -90,72 +90,127 @@ struct ViewerPanel: View {
                 EmptyListState(symbol: "doc.questionmark", title: title, detail: detail).background(Color.difWindow)
             case .text:
                 let _ = viewer.diffRevision
-                if let note = doc.note {
-                    VStack {
-                        Text(note)
-                            .font(.ui(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.difText2)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(0.2), radius: 6, y: 2))
-                            .padding(.top, 10)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
-                }
+                if let note = doc.note { DocumentNote(text: note) }
             }
         }
     }
 }
 
-/// Over a file git is merging: how many conflicts are left, which version the left side shows, and Mark as Resolved.
+/// What there is to say of a comparison without differences, over its text: "Contents are identical".
+struct DocumentNote: View {
+    let text: String
+
+    var body: some View {
+        VStack {
+            Text(text)
+                .font(.ui(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.difText2)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(0.2), radius: 6, y: 2))
+                .padding(.top, 10)
+            Spacer()
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Over a file git is merging: how many conflicts are left, which version the left side shows, and Mark as Resolved; one
+/// that git could write no markers into says how the sides differ instead, and has a button for each. Over one that git
+/// takes for resolved while its conflict markers are still in it (D#156): that they are.
 private struct ConflictBar: View {
     @Bindable var project: Project
-    let path: String
+    let request: DiffRequest
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        let count = store.viewer.conflictCount
-        HStack(spacing: 10) {
-            Image(systemName: count > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .font(.ui(size: 12, weight: .semibold))
-                .foregroundStyle(count > 0 ? Color.orange : Color.difAdded)
-            Text(count == 0 ? L("No conflicts left", "冲突已全部处理") : (count == 1 ? L("1 conflict", "1 处冲突") : L("\(count) conflicts", "\(count) 处冲突")))
-                .font(.ui(size: 12, weight: .semibold))
-                .foregroundStyle(Color.difText)
-                .fixedSize()
-            Text(L("Left:", "左侧：")).font(.ui(size: 11.5)).foregroundStyle(Color.difText3).fixedSize()
-            Picker("", selection: Binding(get: { project.conflictBase }, set: { base in
-                project.conflictBase = base
-                store.syncViewer()
-            })) {
-                ForEach(ConflictBase.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .fixedSize()
-            .help(L("What the left side shows: HEAD’s version, the common ancestor, or the incoming one", "左侧显示的版本：HEAD 的、共同祖先的，或传入的"))
-            Spacer(minLength: 8)
-            Button {
-                store.markResolved(path, in: project)
-            } label: {
-                Text(L("Mark as Resolved", "标记为已解决"))
-                    .font(.ui(size: 11.5, weight: .semibold))
-                    .foregroundStyle(count == 0 ? Color.difOnAccent : Color.difText)
-                    .padding(.horizontal, 10)
-                    .frame(height: UI.s(24))
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(count == 0 ? Color.difAccent : Color.difText.opacity(0.1)))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
+        let isOpen = store.viewer.conflictCount > 0 || store.wholeConflict(request, in: project) != nil
+        // In a narrow window the least needed goes first: what the left side shows.
+        ViewThatFits(in: .horizontal) {
+            row(hasLabel: true, hasPicker: true)
+            row(hasLabel: false, hasPicker: true)
+            row(hasLabel: false, hasPicker: false)
         }
         .padding(.horizontal, 12)
         .frame(height: UI.s(36))
-        .background((count > 0 ? Color.orange : Color.difAdded).opacity(0.1))
+        .background((isOpen ? Color.orange : Color.difAdded).opacity(0.1))
         .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline).frame(height: 1) }
+    }
+
+    private func row(hasLabel: Bool, hasPicker: Bool) -> some View {
+        let count = store.viewer.conflictCount
+        let whole = store.wholeConflict(request, in: project)
+        let isOpen = count > 0 || whole != nil
+        return HStack(spacing: 10) {
+            Image(systemName: isOpen ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(.ui(size: 12, weight: .semibold))
+                .foregroundStyle(isOpen ? Color.orange : Color.difAdded)
+            Text(whole.map(title) ?? (count == 0 ? L("No conflicts left", "冲突已全部处理")
+                                                 : count == 1 ? L("1 conflict", "1 处冲突") : L("\(count) conflicts", "\(count) 处冲突")))
+                .font(.ui(size: 12, weight: .semibold))
+                .foregroundStyle(Color.difText)
+                .lineLimit(1)
+                .layoutPriority(1)
+            if request.kind == .conflicted {
+                if hasLabel { Text(L("Left:", "左侧：")).font(.ui(size: 11.5)).foregroundStyle(Color.difText3).fixedSize() }
+                if hasPicker {
+                    Picker("", selection: Binding(get: { project.conflictBase }, set: { base in
+                        project.conflictBase = base
+                        store.syncViewer()
+                    })) {
+                        ForEach(ConflictBase.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help(L("What the left side shows: HEAD’s version, the common ancestor, or the incoming one", "左侧显示的版本：HEAD 的、共同祖先的，或传入的"))
+                }
+                Spacer(minLength: 8)
+                if whole != nil {
+                    button(L("Keep HEAD’s", "保留 HEAD 的"), prominent: false) { store.takeSide(.ours, path: request.path, in: project) }
+                    button(L("Take Incoming", "采用传入的"), prominent: false) { store.takeSide(.theirs, path: request.path, in: project) }
+                } else {
+                    button(L("Mark as Resolved", "标记为已解决"), prominent: count == 0) { store.markResolved(request.path, in: project) }
+                }
+            } else {
+                Text(request.isStaged
+                     ? L("Staged with the conflict markers still in it. Unstage it to resolve them here.", "暂存时冲突标记还在文件里，取消暂存后可以在这里解决")
+                     : L("git takes this file for resolved, but the conflict markers are still in it", "git 已把这个文件当作解决了，但冲突标记还在里面"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if request.isStaged {
+                    button(L("Unstage", "取消暂存"), prominent: false) { store.unstageToResolve(request.path, in: project) }
+                }
+            }
+        }
+    }
+
+    /// What clashed, for a file without conflict markers.
+    private func title(_ sides: ConflictSides) -> String {
+        switch (sides.ours, sides.theirs) {
+        case (true, true): return L("Changed on both sides", "两边都改了这个文件")
+        case (true, false): return L("Not on the incoming side", "传入的一边没有这个文件")
+        case (false, true): return L("Not in HEAD", "HEAD 没有这个文件")
+        case (false, false): return L("Not on either side", "两边都没有这个文件")
+        }
+    }
+
+    private func button(_ title: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.ui(size: 11.5, weight: .semibold))
+                .foregroundStyle(prominent ? Color.difOnAccent : Color.difText)
+                .padding(.horizontal, 10)
+                .frame(height: UI.s(24))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(prominent ? Color.difAccent : Color.difText.opacity(0.1)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
     }
 }
 
@@ -260,7 +315,7 @@ private struct ViewerHeader: View {
             if tabs == nil { Spacer(minLength: 8) }
             if viewer.request != nil {
                 // Closes the file on screen (#87), as the terminal's × closes its tab; with tabs, their own × do.
-                if tabs == nil {
+                if tabs == nil, store.folders == nil {
                     IconButton(symbol: "xmark", help: store.tip(L("Close File", "关闭文件"), "view.closeFile"), size: 11) {
                         store.closeViewerFile()
                     }
@@ -282,11 +337,12 @@ private struct ViewerHeader: View {
                     IconButton(symbol: "arrow.down", help: store.tip(L("Next Difference", "下一处差异"), "nav.nextDiff")) { viewer.stepDifference(1) }
                     if shed < .toggles, showsCode {
                         Divider().frame(height: 14)
-                        IconButton(symbol: "rectangle.split.2x1", help: store.tip(L("Side-by-Side", "并排视图"), "view.unified"), isActive: !store.settings.unified) {
-                            if store.settings.unified { viewer.toggleUnified() }
-                        }
-                        IconButton(symbol: "rectangle.grid.1x2", help: store.tip(L("Unified", "合并视图"), "view.unified"), isActive: store.settings.unified) {
-                            if !store.settings.unified { viewer.toggleUnified() }
+                        // The view that shows; a click changes to the other (D#156).
+                        let unified = store.settings.unified
+                        IconButton(symbol: unified ? "rectangle.grid.1x2" : "rectangle.split.2x1",
+                                   help: store.tip(unified ? L("Unified · click for side by side", "合并视图 · 点击切换为并排")
+                                                           : L("Side by side · click for unified", "并排视图 · 点击切换为合并"), "view.unified")) {
+                            viewer.toggleUnified()
                         }
                         IconButton(symbol: "space", help: store.tip(L("Ignore Whitespace", "忽略空白差异"), "view.whitespace"), isActive: store.settings.ignoreWhitespace) {
                             viewer.toggleWhitespace()
@@ -305,7 +361,7 @@ private struct ViewerHeader: View {
                         viewer.toggleWrap()
                     }
                 }
-                if viewer.isTextDocument, shed < .buttons, showsCode {
+                if viewer.isTextDocument, shed < .buttons, showsCode, store.folders == nil {
                     let available = viewer.annotating || viewer.canAnnotate
                     IconButton(symbol: "person.text.rectangle", help: L("Annotate with Git Blame", "逐行追溯 (Blame)：每行最后由谁在何时修改"),
                                isActive: viewer.annotating, size: 12.5) {
@@ -323,7 +379,7 @@ private struct ViewerHeader: View {
                     IconButton(symbol: "magnifyingglass", help: L("Find in File (⌘F)", "在文件中查找 (⌘F)"), isActive: viewer.findVisible) {
                         if viewer.findVisible { viewer.hideFind() } else { viewer.showFind() }
                     }
-                    Divider().frame(height: 14)
+                    if store.folders == nil { Divider().frame(height: 14) }
                 }
             }
             // What the window shows, and the floor plan it lies by (#43): here while the viewer shows.
@@ -335,15 +391,7 @@ private struct ViewerHeader: View {
 
     /// Leave room for the traffic lights when this header is the leftmost thing in the window.
     private var leadingInset: CGFloat {
-        store.isUnderTrafficLights(.viewer) ? 84 : 14
-    }
-
-    private func differenceLabel(_ viewer: ViewerModel) -> String {
-        let total = viewer.hunkCount
-        if let focused = viewer.focusedHunk {
-            return L("\(focused + 1) of \(total) differences", "第 \(focused + 1) / \(total) 处差异")
-        }
-        return total == 1 ? L("1 difference", "1 处差异") : L("\(total) differences", "\(total) 处差异")
+        store.isUnderTrafficLights(.viewer) ? max(14, store.trafficLightsRoom + 6) : 14
     }
 }
 
@@ -464,7 +512,7 @@ private struct TabDetailLine: View {
 }
 
 /// How far through the differences the diff is: "第 1 / 6 处差异".
-@MainActor private func differenceLabel(_ viewer: ViewerModel) -> String {
+@MainActor func differenceLabel(_ viewer: ViewerModel) -> String {
     let total = viewer.hunkCount
     if let focused = viewer.focusedHunk {
         return L("\(focused + 1) of \(total) differences", "第 \(focused + 1) / \(total) 处差异")
@@ -720,8 +768,20 @@ private struct AnnotationCard: View {
     }
 }
 
+/// The titles of a document, which follow edits to it and git's count of its lines.
+private struct DocumentTitles: View {
+    let document: DiffDocument
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        let _ = store.viewer.diffRevision
+        let titles = document.titles { store.countedOnScreen }
+        PaneTitles(left: titles.left, right: titles.right, unified: store.settings.unified, dividerX: store.viewer.dividerX)
+    }
+}
+
 /// Revision labels above each pane.
-private struct PaneTitles: View {
+struct PaneTitles: View {
     var left: String
     var right: String
     var unified: Bool
@@ -759,7 +819,7 @@ private struct PaneTitles: View {
     }
 }
 
-private struct FindBar: View {
+struct FindBar: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {

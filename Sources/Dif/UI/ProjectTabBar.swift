@@ -29,7 +29,6 @@ struct ProjectTabBar: View {
     @Environment(AppStore.self) private var store
     @State private var drag: TabBarDrag?
     @State private var frames = TabFrames()
-    @State private var listOpen = false
 
     static let space = "projectTabs"
 
@@ -59,9 +58,9 @@ struct ProjectTabBar: View {
             if !aside.isEmpty || drag != nil {
                 lessUsed(aside, targeted: target?.aside == true)
             }
-            IconButton(symbol: "chevron.down", help: L("All Projects", "所有项目"), isActive: listOpen, size: 11) { listOpen.toggle() }
-                .popover(isPresented: $listOpen, arrowEdge: .bottom) {
-                    AllProjectsList { listOpen = false }.environment(store)
+            IconButton(symbol: "chevron.down", help: L("All Projects", "所有项目"), isActive: store.allProjectsShown, size: 11) { store.allProjectsShown.toggle() }
+                .popover(isPresented: Bindable(store).allProjectsShown, arrowEdge: .bottom) {
+                    AllProjectsList { store.allProjectsShown = false }.environment(store)
                 }
         }
         .padding(.trailing, 8)
@@ -71,7 +70,7 @@ struct ProjectTabBar: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Color.difBorder).frame(height: 1) }
         .overlay(alignment: .topLeading) {
             // Where a dragged tab would go.
-            if let x = target?.x {
+            if let x = target?.x, store.ordersProjectsByHand {
                 RoundedRectangle(cornerRadius: 1)
                     .fill(Color.difAccent)
                     .frame(width: 2, height: UI.s(20))
@@ -160,7 +159,7 @@ struct ProjectTabBar: View {
             if !drag.aside { store.setAside(drag.key, true) }
         } else {
             if drag.aside { store.setAside(drag.key, false) }
-            store.moveProjects(drag.roots, before: target.before)
+            if store.ordersProjectsByHand { store.moveProjects(drag.roots, before: target.before) }
         }
     }
 }
@@ -189,7 +188,7 @@ extension AppStore {
     }
 }
 
-private struct ProjectTabItem: View {
+struct ProjectTabItem: View {
     let tab: TopTab
     let isActive: Bool
     let isDragged: Bool
@@ -208,8 +207,9 @@ private struct ProjectTabItem: View {
         let project = self.project
         let showsClose = isActive || hovering
         Button { store.pickTab(tab.key) } label: {
-            // The tab is as wide as it is without the ×: shown, the × takes its room from the name, as in Chrome.
-            sized(content(project, changes: changes, waiting: waiting, closeRoom: false)).hidden()
+            // The tab on screen has room for its × (#138). The others are as wide as they are without one: shown under
+            // the pointer, the × takes its room from the name, as in Chrome, and nothing moves (#64).
+            sized(content(project, changes: changes, waiting: waiting, closeRoom: isActive)).hidden()
                 .overlay { sized(content(project, changes: changes, waiting: waiting, closeRoom: showsClose)) }
                 .frame(height: UI.s(28))
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -220,8 +220,8 @@ private struct ProjectTabItem: View {
         .overlay(alignment: .trailing) { closeButton(project).padding(.trailing, 5) }
         .opacity(isDragged ? 0.45 : 1)
         .onHover { hovering = $0 }
-        .help(tip(project, changes: changes))
-        .contextMenu { menu(project) }
+        .help(store.tabTip(tab))
+        .contextMenu { ProjectTabMenu(tab: tab) }
     }
 
     private func sized(_ content: some View) -> some View {
@@ -306,9 +306,16 @@ private struct ProjectTabItem: View {
                 .overlay(Image(systemName: "folder").font(.ui(size: 8.5, weight: .medium)).foregroundStyle(Color.difText2))
         }
     }
+}
 
-    private func tip(_ project: Project?, changes: Int) -> String {
-        var lines = [project?.url.displayPath ?? tab.key]
+extension AppStore {
+    /// A tab's tooltip: where it is (`name` first, where the tab does not show it), its branch, and its changes.
+    func tabTip(_ tab: TopTab, named: Bool = false) -> String {
+        let changes = tab.projects.reduce(0) { $0 + $1.changedFiles.count }
+        var project: Project?
+        if case .project(let id) = tab.kind { project = projects.first { $0.id == id } }
+        var lines = named ? [tabTitle(tab)] : []
+        lines.append(project?.url.displayPath ?? tab.key)
         if let project {
             var line = project.branchLabel
             if changes > 0 { line += L(" · \(changes) changes", " · \(changes) 处改动") }
@@ -321,9 +328,22 @@ private struct ProjectTabItem: View {
         }
         return lines.joined(separator: "\n")
     }
+}
 
-    /// A tab's right-click: what its row's menu in the list has, ordering aside (tabs are dragged).
-    @ViewBuilder private func menu(_ project: Project?) -> some View {
+/// A tab's right-click: what its row's menu in the list has, ordering aside (tabs are dragged).
+struct ProjectTabMenu: View {
+    let tab: TopTab
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        if case .project(let id) = tab.kind {
+            items(store.projects.first { $0.id == id })
+        } else {
+            items(nil)
+        }
+    }
+
+    @ViewBuilder private func items(_ project: Project?) -> some View {
         let aside = store.isSetAside(tab.key)
         let setAside = Button(aside ? L("Move Out of Less Used", "移出不常用") : L("Move to Less Used", "移到不常用")) {
             store.setAside(tab.key, !aside)
@@ -341,6 +361,8 @@ private struct ProjectTabItem: View {
             }
             Button(L("Refresh", "刷新")) { store.refreshAndDiscover(project) }
             Button(L("Rename…", "重命名…")) { store.askProjectName(project) }
+            Divider()
+            ProjectRemoteItems(project: project)
             if AppEnvironment.hasTerminal && !project.needsAccess {
                 Divider()
                 Button(L("Open Terminal Here", "在这里打开终端")) { store.openTerminal(in: project) }
@@ -372,7 +394,7 @@ private struct ProjectTabItem: View {
 
 /// Every project, dropped down from the arrow at the row's end, searched by name (and for a repository inside another
 /// by its path from there). Up and Down move through them, Return opens one, Escape closes.
-private struct AllProjectsList: View {
+struct AllProjectsList: View {
     @Environment(AppStore.self) private var store
     let close: () -> Void
     @State private var query = ""
@@ -395,7 +417,7 @@ private struct AllProjectsList: View {
 
     private var entries: [Entry] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
-        let lines = trimmed.isEmpty ? store.projectLines : store.projectLines(matching: store.projectMatches(trimmed))
+        let lines = trimmed.isEmpty ? store.projectLines : store.projectLines(matching: store.projectMatches(trimmed), collapsed: [])
         let parts = store.projectSections(lines)
         func entry(_ line: ProjectTree.Line) -> Entry {
             switch line {

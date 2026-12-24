@@ -7,9 +7,11 @@ mod caption;
 pub mod components;
 mod dialog;
 mod file_tree;
+mod folder_comparison;
 mod git_graph;
 mod menu;
 mod popups;
+mod project_rail;
 mod project_tabs;
 mod group_panel;
 mod layout_switches;
@@ -17,6 +19,7 @@ mod project_panel;
 mod commit_panel;
 mod sidebar;
 mod terminal_panel;
+mod text_comparison;
 mod themes;
 mod viewer_panel;
 
@@ -24,7 +27,7 @@ pub use components::ViewState;
 
 use crate::app::App;
 use crate::geom::{Color, Rect, Size};
-use crate::layout::{self, Axis, Region};
+use crate::layout::{self, Axis, Region, SizeKey};
 use crate::paint::{Overflow, Weight};
 use crate::platform::Platform;
 use crate::ui::{layer, Align, Id, Ui};
@@ -57,15 +60,47 @@ pub fn root(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform) {
     if caption {
         ui.window_drag_area(Rect::new(0.0, 0.0, bounds.w, caption::bar_height(ui)));
     }
-    let content = Rect::new(bounds.x, bounds.y + app.tabs_height, bounds.w, (bounds.h - app.tabs_height).max(0.0));
+    if app.compares_texts() {
+        // Two texts, and nothing of a project's (#135).
+        text_comparison::text_comparison(app, ui, platform, bounds);
+        popups::popups(app, &mut vs, ui, platform);
+        menu::menu(app, ui);
+        if caption {
+            caption::caption_buttons(app, ui, platform);
+        }
+        toast(app, ui);
+        vs.end_frame();
+        app.views = vs;
+        return;
+    }
+    // Or their pictures (#148): a column at the left edge, beside every panel.
+    let rail = if app.uses_rail() { project_rail::width(ui) } else { 0.0 };
+    if app.folders.is_some() {
+        // Two folders, and nothing of a project's (#146).
+        folder_comparison::folder_comparison(app, &mut vs, ui, platform, bounds);
+        popups::popups(app, &mut vs, ui, platform);
+        menu::menu(app, ui);
+        if caption {
+            caption::caption_buttons(app, ui, platform);
+        }
+        toast(app, ui);
+        vs.end_frame();
+        app.views = vs;
+        return;
+    }
+    let content = Rect::new(bounds.x + rail, bounds.y + app.tabs_height, (bounds.w - rail).max(0.0), (bounds.h - app.tabs_height).max(0.0));
     if tabs {
         project_tabs::tab_bar(app, &mut vs, ui, platform, Rect::new(bounds.x, bounds.y, bounds.w, app.tabs_height), caption_w);
     }
+    if rail > 0.0 {
+        project_rail::rail(app, ui, platform, Rect::new(bounds.x, bounds.y, rail, bounds.h));
+    }
 
     // The parts that show, where the floor plan puts them (#43).
+    app.sync_docked_graph();
     let preset = app.settings.layout;
     // The viewer's header is as tall as the interface is big (#99): `viewer_panel` takes it, and the line under it.
-    let layout = layout::solve(preset, &app.shown_regions(), content, &app.settings.sizes, ui.theme.s(38.0) + 1.0);
+    let layout = layout::solve(preset, &app.shown_regions(), content, &app.settings.layout_sizes(), ui.theme.s(38.0) + 1.0);
     let project = app.current_project().map(|p| p.id);
     // Maximized (or on its way there and back), the terminal panel is drawn over everything else, after it.
     let over = project.is_some() && (app.terminals.maximized || app.terminals.motion.is_some());
@@ -80,6 +115,7 @@ pub fn root(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform) {
                 Some(folder) => group_panel::group_panel(app, &mut vs, ui, platform, folder, rect),
                 None => project_panel::project_panel(app, &mut vs, ui, platform, rect),
             },
+            Region::Graph => git_graph::docked_graph(app, &mut vs, ui, platform, rect),
             Region::Viewer if app.needs_missing_git() => sidebar::git_missing(app, ui, platform, rect),
             // A file opened on its own shows in the welcome's place too.
             Region::Viewer if project.is_some() || app.viewer.loose => viewer_panel::viewer_panel(app, &mut vs, ui, platform, rect),
@@ -102,9 +138,16 @@ pub fn root(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform) {
         let vertical = d.axis == Axis::Row;
         let rect = if vertical { Rect::new(d.line.x - 3.0, d.line.y, 7.0, d.line.h) } else { Rect::new(d.line.x, d.line.y - 3.0, d.line.w, 7.0) };
         let mut value = d.length;
-        let done = splitter(ui, Id::new("split").with(d.key.name()), rect, vertical, &mut value, d.least, d.most, d.sign);
+        let id = Id::new("split").with(d.key.name());
+        let done = splitter(ui, id, rect, vertical, &mut value, d.least, d.most, d.sign);
         if (value - d.length).abs() >= 0.5 {
-            *app.settings.sizes.get_mut(d.key) = value;
+            match d.key {
+                SizeKey::GraphHeight => {
+                    let start = ui.st.drag_value.filter(|(dragged, _)| *dragged == id).map_or(d.length, |(_, start)| start);
+                    app.drag_graph(value, start, t.s(120.0));
+                }
+                key => *app.settings.sizes.get_mut(key) = value,
+            }
         }
         if done {
             app.settings.save();

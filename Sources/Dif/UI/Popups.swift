@@ -68,7 +68,21 @@ struct QuickOpenView: View {
                             onTab: { model.cycleScope($0 ? -1 : 1) })
                     .frame(height: UI.s(24))
                 if model.isIndexing { ProgressView().controlSize(.small).scaleEffect(0.7) }
-                if model.scope != .recent, model.scope != .branches, model.scope != .stashes {
+                if model.scope == .merge {
+                    Text(L("Merge into \(model.mergeTarget)", "合并到 \(model.mergeTarget)"))
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if model.scope == .remoteBranches, case .push(let local) = model.remoteUse {
+                    Text(L("Push \(local) to", "推送 \(local) 到"))
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if model.scope != .recent, model.scope != .branches, model.scope != .stashes, model.scope != .merge, model.scope != .remoteBranches {
                     HStack(spacing: 2) {
                         ScopeTab(title: L("All", "全部"), isSelected: model.scope == .all) { model.setScope(.all) }
                         ScopeTab(title: L("Files", "文件"), isSelected: model.scope == .files) { model.setScope(.files) }
@@ -109,13 +123,31 @@ struct QuickOpenView: View {
                 }
             }
 
+            if model.scope == .merge {
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+                MergeOptionsRow(options: $model.mergeOptions)
+            }
             Rectangle().fill(Color.difHairline).frame(height: 1)
             HStack(spacing: 14) {
                 Hint(keys: "↑↓", text: L("Navigate", "选择"))
-                if model.scope == .branches {
+                if model.scope == .merge {
+                    Hint(keys: "↩", text: L("Merge", "合并"))
+                    Spacer()
+                    Text(L("Or type a tag or a commit", "也可输入标签或提交哈希"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                } else if model.scope == .branches {
                     Hint(keys: "↩", text: L("Compare", "比较"))
                     Spacer()
                     Text(L("Branches compare from where they forked from HEAD · or type a commit", "分支从与 HEAD 的分叉点开始比较 · 也可输入提交哈希"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                } else if model.scope == .remoteBranches {
+                    Hint(keys: "↩", text: L("Choose", "确定"))
+                    Spacer()
+                    Text(model.remoteUse == .pull ? L("Branches as of the last fetch", "以上次获取到的分支为准") : L("Or type a new branch’s name", "也可输入新分支的名字"))
                         .font(.ui(size: 11))
                         .foregroundStyle(Color.difText3)
                         .lineLimit(1)
@@ -149,12 +181,20 @@ struct QuickOpenView: View {
         case .recent: return L("Recent files", "最近的文件")
         case .branches: return L("Compare the working tree with a branch, tag or commit", "将工作区与分支、标签或提交比较")
         case .stashes: return L("Stashes", "Stash 列表")
+        case .merge: return L("Pick a branch to merge", "选择要合并的分支")
+        case .remoteBranches:
+            return store.quickOpen.remoteUse == .pull ? L("Pick the remote branch to pull", "选择要拉取的远程分支") : L("Pick a remote branch", "选择远程分支")
         }
     }
 
     private func emptyText(_ model: QuickOpenModel) -> String {
-        if model.scope == .branches {
+        if model.scope == .branches || model.scope == .merge {
             return model.isIndexing ? L("Reading branches…", "正在读取分支…") : L("No branches · type a commit hash", "没有分支 · 可输入提交哈希")
+        }
+        if model.scope == .remoteBranches {
+            if model.isIndexing { return L("Reading branches…", "正在读取分支…") }
+            return model.remoteUse == .pull ? L("No such remote branch · one made just now shows after a fetch", "没有这个远程分支 · 刚新建的要先获取一次")
+                                            : L("Not a valid branch name", "不是有效的分支名")
         }
         if model.scope == .stashes {
             if model.isIndexing { return L("Reading stashes…", "正在读取 stash…") }
@@ -162,6 +202,48 @@ struct QuickOpenView: View {
         }
         if model.isIndexing { return L("Indexing files…", "正在索引文件…") }
         return model.query.isEmpty ? L("Type to search", "输入以搜索") : L("Nothing found", "没有找到")
+    }
+}
+
+/// Git ▸ Merge…'s boxes (#133), as git's own options. The ones another decides are ticked or not, and dimmed.
+private struct MergeOptionsRow: View {
+    @Binding var options: Git.MergeOptions
+
+    var body: some View {
+        HStack(spacing: 18) {
+            Box(title: L("No fast-forward", "不快进"), flag: "--no-ff", isOn: options.showsNoFastForward,
+                isEnabled: options.noFastForwardApplies) { options.noFastForward.toggle() }
+            Box(title: L("Squash", "压缩"), flag: "--squash", isOn: options.squash, isEnabled: true) { options.squash.toggle() }
+            Box(title: L("Don't commit", "不自动提交"), flag: "--no-commit", isOn: options.showsNoCommit,
+                isEnabled: options.noCommitApplies) { options.noCommit.toggle() }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: UI.s(34))
+    }
+
+    private struct Box: View {
+        var title: String
+        var flag: String
+        var isOn: Bool
+        var isEnabled: Bool
+        var action: () -> Void
+
+        var body: some View {
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    Image(systemName: isOn ? "checkmark.square.fill" : "square")
+                        .font(.ui(size: 13))
+                        .foregroundStyle(isOn ? Color.difAccent : Color.difText3)
+                    Text(title).font(.ui(size: 12)).foregroundStyle(Color.difText)
+                    Text(flag).font(.code(10.5)).foregroundStyle(Color.difText3)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!isEnabled)
+            .opacity(isEnabled ? 1 : 0.45)
+        }
     }
 }
 
@@ -222,12 +304,16 @@ private struct QuickOpenRow: View {
                 if let kind {
                     Text(kind.letter).font(.ui(size: 10.5, weight: .bold, design: .rounded)).foregroundStyle(Color.status(kind))
                 }
-            case .action(let command):
+            case .action(let command, let english):
                 Image(systemName: command.symbol)
                     .font(.ui(size: 12))
                     .foregroundStyle(Color.difText2)
                     .frame(width: UI.s(18))
-                Text(command.title).font(.ui(size: 13)).foregroundStyle(Color.difText).lineLimit(1)
+                Text(command.title).font(.ui(size: 13)).foregroundStyle(Color.difText).lineLimit(1).layoutPriority(1)
+                if let english {
+                    Text(english.replacingOccurrences(of: "…", with: ""))
+                        .font(.ui(size: 11.5)).foregroundStyle(Color.difText3).lineLimit(1)
+                }
                 Spacer(minLength: 6)
                 KeyCaps(shortcut: command.shortcut)
             case .ref(let ref, let positions):
@@ -252,7 +338,16 @@ private struct QuickOpenRow: View {
                     .font(.ui(size: 12))
                     .foregroundStyle(Color.difText2)
                     .frame(width: UI.s(18))
-                Text(L("Compare with commit “\(text)”", "与提交“\(text)”比较")).font(.ui(size: 13)).foregroundStyle(Color.difText).lineLimit(1)
+                Text(store.quickOpen.scope == .merge ? L("Merge “\(text)”", "合并“\(text)”") : L("Compare with commit “\(text)”", "与提交“\(text)”比较"))
+                    .font(.ui(size: 13)).foregroundStyle(Color.difText).lineLimit(1)
+                Spacer(minLength: 6)
+            case .newRemoteBranch(let target):
+                Image(systemName: "plus")
+                    .font(.ui(size: 12))
+                    .foregroundStyle(Color.difAccent)
+                    .frame(width: UI.s(18))
+                Text(target.name).font(.ui(size: 13)).foregroundStyle(Color.difText).lineLimit(1).truncationMode(.middle)
+                Text(L("new branch", "新分支")).font(.ui(size: 10.5, weight: .semibold)).foregroundStyle(Color.difAccent)
                 Spacer(minLength: 6)
             case .stash(let entry, let positions):
                 Image(systemName: "tray.full")
@@ -551,7 +646,8 @@ struct GoToLineView: View {
     @State private var text = ""
 
     var body: some View {
-        let total = store.viewer.document?.right.lines.count ?? 0
+        let side = store.viewer.container?.canvas.editSide ?? .right
+        let total = store.viewer.document?.buffer(side).lines.count ?? 0
         HStack(spacing: 10) {
             Image(systemName: "arrow.right.to.line").font(.ui(size: 14, weight: .medium)).foregroundStyle(Color.difText2)
             SearchField(text: $text, placeholder: L("Line number (1–\(total))", "行号 (1–\(total))"), font: .systemFont(ofSize: 15 * UI.scale),
@@ -1022,15 +1118,35 @@ struct SettingsView: View {
             row(L("Layout", "布局")) {
                 LayoutChoices()
             }
-            // A list in the sidebar, or tabs along the top of the window (#64).
+            row(L("Show the file tree in", "文件树显示在")) { FileTreePlacePicker() }
+            // A list in the sidebar, tabs along the top of the window (#64), or pictures at its left edge (#148).
             row(L("Show projects as", "项目显示在")) {
-                Picker("", selection: Binding(get: { settings.projectTabs }, set: { store.setProjectTabs($0) })) {
-                    Text(L("Sidebar List", "左侧列表")).tag(false)
-                    Text(L("Tabs at the Top", "顶部标签")).tag(true)
+                Picker("", selection: Binding(get: { settings.projectPlace }, set: { store.setProjectPlace($0) })) {
+                    Text(L("List", "左侧列表")).tag(ProjectPlace.list)
+                    Text(L("Top Tabs", "顶部标签")).tag(ProjectPlace.tabs)
+                    Text(L("Icons", "左侧图标栏")).tag(ProjectPlace.rail)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: UI.s(240), alignment: .trailing)
+            }
+            // As dragged, or the one changed last first, which is read again on coming back to DiffCode (#142).
+            VStack(alignment: .trailing, spacing: 6) {
+                row(L("Order projects by", "项目排序")) {
+                    Picker("", selection: Binding(get: { settings.projectOrder }, set: { store.setProjectOrder($0) })) {
+                        Text(L("My Order", "手动")).tag(ProjectOrder.manual)
+                        Text(L("Last Change", "最近修改")).tag(ProjectOrder.recent)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: UI.s(240), alignment: .trailing)
+                }
+                if settings.projectOrder == .recent {
+                    Text(L("Counts edits not committed yet · sorted again when you come back to DiffCode",
+                           "包括还没提交的修改 · 切回 DiffCode 时重新排序"))
+                        .font(.ui(size: 11.5))
+                        .foregroundStyle(Color.difText3)
+                }
             }
             // How far down an added folder that is not a repository is searched for repositories (D#101).
             VStack(alignment: .trailing, spacing: 6) {
@@ -1184,6 +1300,16 @@ struct SettingsView: View {
         }
     }
 
+    /// Under the branch double-click's choice (#131).
+    static func branchDoubleClickNote(_ choice: Settings.BranchDoubleClick) -> String {
+        switch choice {
+        case .checkout: return L("Checks it out; one checked out in another work tree opens that one",
+                                 "在 Git 树里双击检出分支；已在别的 worktree 里检出的，切换到那个 worktree")
+        case .compare: return L("Lists what the current branch changed since it forked from that one",
+                                "在 Git 树里双击列出当前分支自与它分叉以来的变更，检出在右键菜单里")
+        }
+    }
+
     private var gitPage: some View {
         @Bindable var settings = store.settings
         return VStack(alignment: .leading, spacing: 16) {
@@ -1218,8 +1344,10 @@ struct SettingsView: View {
                     .frame(width: UI.s(240), alignment: .trailing)
                 }
                 Text(settings.confirmCommitPush
-                     ? L("After the commit, the commits to push are listed for a last look", "提交后先列出要推送的提交，确认后再推送")
-                     : L("Pushes to the upstream right after the commit; a new branch still asks", "提交后直接推送到上游分支；新分支仍会先问你"))
+                     ? L("The commits to push are listed first, also for the Push button above the changes",
+                         "先列出要推送的提交，确认后再推送；变更列表上方的「推送」按钮也一样")
+                     : L("Pushes at once, as does the Push button above the changes; a new branch still asks",
+                         "直接推送到上游分支，变更列表上方的「推送」按钮也一样；新分支仍会先问你"))
                     .font(.ui(size: 11.5))
                     .foregroundStyle(Color.difText3)
                     .multilineTextAlignment(.trailing)
@@ -1253,6 +1381,21 @@ struct SettingsView: View {
                     .frame(width: UI.s(240), alignment: .trailing)
                 }
                 Text(Self.authorAvatarsNote(settings.authorAvatars))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(alignment: .trailing, spacing: 6) {
+                row(L("Double-click a branch", "双击分支")) {
+                    Picker("", selection: Binding(get: { settings.branchDoubleClick }, set: { settings.branchDoubleClick = $0; settings.save() })) {
+                        ForEach(Settings.BranchDoubleClick.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: UI.s(240), alignment: .trailing)
+                }
+                Text(Self.branchDoubleClickNote(settings.branchDoubleClick))
                     .font(.ui(size: 11.5))
                     .foregroundStyle(Color.difText3)
                     .multilineTextAlignment(.trailing)
@@ -1299,6 +1442,32 @@ struct SettingsView: View {
                         .foregroundStyle(Color.difText3)
                         .multilineTextAlignment(.trailing)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .trailing, spacing: 6) {
+                    row(L("Notify when a command finishes", "命令完成时通知")) {
+                        Picker("", selection: Binding(get: { settings.notifyCommandEnd }, set: { store.terminals.setNotifyCommandEnd($0) })) {
+                            Text(L("Off", "关")).tag(false)
+                            Text(L("On", "开")).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: UI.s(240), alignment: .trailing)
+                    }
+                    if settings.notifyCommandEnd, CommandNotifier.shared.isRefused {
+                        HStack(spacing: 8) {
+                            Text(L("macOS does not let DiffCode send notifications", "macOS 没有允许 DiffCode 发通知"))
+                                .font(.ui(size: 11.5))
+                                .foregroundStyle(Color.difWarning)
+                            BannerButton(title: L("Open System Settings…", "打开系统设置…"), prominent: false) { CommandNotifier.openSystemSettings() }
+                        }
+                    } else {
+                        Text(L("If it ran 10 seconds or more and DiffCode is in the background; not over SSH",
+                               "运行 10 秒以上、结束时 DiffCode 不在前台才通知；SSH 上的命令除外"))
+                            .font(.ui(size: 11.5))
+                            .foregroundStyle(Color.difText3)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             if CommandLineTool.script != nil {

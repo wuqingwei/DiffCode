@@ -85,10 +85,15 @@ impl App {
             return self.show_ssh_problem(message, detail, None);
         }
         let root = ssh::Location { target: typed.target, path: top }.to_path();
-        if let Some(existing) = self.projects.iter().find(|p| ssh::location(&p.url) == ssh::location(&root)).map(|p| p.id) {
+        if let Some(p) = self.projects.iter_mut().find(|p| ssh::location(&p.url) == ssh::location(&root)) {
+            // A work tree git listed (#166), now added by hand: it stays whatever happens to the list.
+            p.is_derived = false;
+            let existing = p.id;
             self.select(existing);
+            self.persist_projects();
             self.show_toast(l("Already in the list", "已经在列表里了"));
             // One added before may hold repositories that are not listed yet (#125).
+            self.list_again(&root);
             self.look_inside(vec![existing]);
             return;
         }
@@ -119,6 +124,7 @@ impl App {
         // A window of one folder is that group already.
         if self.single.is_none() {
             let folder = ssh::Location { target: typed.target.clone(), path: typed.path.clone() }.to_path();
+            self.list_again(&folder);
             if !self.settings.groups.iter().any(|g| ssh::location(g) == ssh::location(&folder)) {
                 self.settings.groups.push(folder);
             }
@@ -127,9 +133,10 @@ impl App {
         let mut landed = None;
         let mut listed = Vec::new();
         for root in inside {
-            if let Some(existing) = self.projects.iter().find(|p| ssh::location(&p.url) == ssh::location(&root)).map(|p| p.id) {
-                landed = landed.or(Some(existing));
-                listed.push(existing);
+            if let Some(existing) = self.projects.iter_mut().find(|p| ssh::location(&p.url) == ssh::location(&root)) {
+                existing.is_derived = false;
+                landed = landed.or(Some(existing.id));
+                listed.push(existing.id);
                 continue;
             }
             let id = self.install(root);

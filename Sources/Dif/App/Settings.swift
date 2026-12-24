@@ -46,6 +46,22 @@ final class Settings {
         }
     }
 
+    /// What a double-click on a branch does in the Git graph (#131), in its list or on a commit; tags keep asking to
+    /// check out.
+    enum BranchDoubleClick: String, CaseIterable {
+        /// Checks it out; one checked out in another work tree brings that one up.
+        case checkout
+        /// Lists what the current branch changed since it forked from that one.
+        case compare
+
+        var title: String {
+            switch self {
+            case .checkout: return L("Check out", "检出")
+            case .compare: return L("Show changes", "查看变更")
+            }
+        }
+    }
+
     enum Appearance: String, CaseIterable {
         case system, light, dark
 
@@ -166,6 +182,10 @@ final class Settings {
     var listHeight: Double
     var sidebarHeight: Double
     var columnWidth: Double
+    /// How tall the Git graph is while it is docked over the list and the viewer (#165), unfolded.
+    var graphHeight: Double
+    /// The docked graph is folded to its toolbar.
+    var graphFolded: Bool
     /// Which of the floor plans lays out the window (#43).
     var layout: WindowLayout.Preset
     /// What each window shows of the sidebar, the list and the viewer, as the last one left them: a new window
@@ -173,6 +193,10 @@ final class Settings {
     var sidebarVisible: Bool
     var listVisible: Bool
     var viewerVisible: Bool
+    /// The Git graph is docked over the list and the viewer (#165), rather than dropping down from a branch.
+    var graphVisible: Bool
+    /// The file tree is a tab beside Changes and Log (#167), rather than under the projects in the sidebar.
+    var treeInList: Bool
     /// The terminals were on screen when DiffCode last quit, so they come back with it (#40).
     var terminalVisible: Bool
     /// Every terminal tab open when DiffCode last quit, to open again (#88); nil: saved by a version without them.
@@ -184,8 +208,10 @@ final class Settings {
     var logDetailsWidth: Double
     /// How tall the projects may grow above the file tree, as the user dragged it; nil is automatic.
     var projectsHeight: Double?
-    /// The projects as a row of tabs along the top of the window rather than the list in the sidebar (#64).
-    var projectTabs: Bool
+    /// Where the projects show: a list in the sidebar, tabs along the top (#64), or pictures at the left edge (#148).
+    var projectPlace: ProjectPlace
+    /// The projects as the user dragged them, or the one changed last first (#142).
+    var projectOrder: ProjectOrder
     /// What stands for a commit's author in the Log and the Git graph (#82).
     var authorAvatars: AuthorAvatars
     /// How tall the selected commit's details are under the Log's commits, as the user dragged them; nil is the
@@ -200,8 +226,18 @@ final class Settings {
     var treeOpenApp: String?
     /// Repository key → full ref name → explicit favorite choice (including unstarred defaults).
     var branchFavorites: [String: [String: Bool]] = [:]
+    /// Repository key → how the Git graph's branch list was last folded (#131): "s:<section>" for each closed section,
+    /// "p:<folder>" for each open folder. A repository not here gets the first look: its current branch's folder
+    /// and origin open.
+    var branchFolds: [String: [String]] = [:]
+    /// What a double-click on a branch does in the Git graph (#131).
+    var branchDoubleClick: BranchDoubleClick
+    /// A system notification when a command that ran for a while in a terminal finishes in the background (#134).
+    var notifyCommandEnd: Bool
     /// The Git graph dropdown over the whole window (its Maximize button).
     var gitGraphMaximized: Bool
+    /// The Git graph shows its branch list, on its left (#165).
+    var gitGraphBranches: Bool
     /// How wide the Git graph's branch list is, as the user dragged it; nil is the usual width.
     var gitGraphBranchesWidth: Double?
     /// The Git graph shows the selected commit's message and files on its right (#77).
@@ -219,6 +255,8 @@ final class Settings {
     var useStagingArea: Bool
     /// Commit and Push shows the push dialog before pushing (#62); off, it pushes to the upstream at once.
     var confirmCommitPush: Bool
+    /// The commit button pushes after the commit, and says so (#121): the way last picked in its menu.
+    var commitThenPush: Bool
     /// The code view's scroll bar drawn wide and strong, as VS Code draws it, so it is easy to find and to grab.
     var prominentScrollbars: Bool
     /// The file in miniature beside the code (#126).
@@ -263,6 +301,8 @@ final class Settings {
     var terminalShell: String?
     /// Each project's scripts (#121), by its key; a worktree has its repository's.
     var projectScripts: [String: [ProjectScript]] = [:]
+    /// The scripts every project has (#136).
+    var globalScripts: [ProjectScript] = []
     /// The names the user gave projects in DiffCode (#127), by the project's key; their folders keep their own.
     var projectNames: [String: String] = [:]
     /// How often, in minutes, the remotes of every project are fetched while a window shows (#51); 0 never.
@@ -317,12 +357,16 @@ final class Settings {
         listHeight = defaults.object(forKey: "listHeight") as? Double ?? WindowLayout.SizeKey.listHeight.defaultValue
         sidebarHeight = defaults.object(forKey: "sidebarHeight") as? Double ?? WindowLayout.SizeKey.sidebarHeight.defaultValue
         columnWidth = defaults.object(forKey: "columnWidth") as? Double ?? WindowLayout.SizeKey.columnWidth.defaultValue
+        graphHeight = defaults.object(forKey: "graphHeight") as? Double ?? WindowLayout.SizeKey.graphHeight.defaultValue
+        graphFolded = defaults.bool(forKey: "graphFolded")
         // Before the floor plans, the one choice was where the terminals ran (#38): full width is a plan of its own.
         layout = defaults.string(forKey: "layout").flatMap(WindowLayout.Preset.init(rawValue:))
             ?? (defaults.string(forKey: "terminalPlacement") == "fullWidth" ? .terminalBottom : .standard)
         sidebarVisible = defaults.object(forKey: "sidebarVisible") as? Bool ?? true
         listVisible = defaults.object(forKey: "listVisible") as? Bool ?? true
         viewerVisible = defaults.object(forKey: "viewerVisible") as? Bool ?? true
+        graphVisible = defaults.bool(forKey: "graphVisible")
+        treeInList = defaults.bool(forKey: "treeInList")
         terminalVisible = defaults.bool(forKey: "terminalVisible")
         commitBoxWidth = defaults.object(forKey: "commitBoxWidth") as? Double ?? 380
         logDetailsWidth = defaults.object(forKey: "logDetailsWidth") as? Double ?? 460
@@ -332,6 +376,7 @@ final class Settings {
         showIgnoredFiles = defaults.bool(forKey: "showIgnoredFiles")
         useStagingArea = defaults.bool(forKey: "useStagingArea")
         confirmCommitPush = defaults.object(forKey: "confirmCommitPush") as? Bool ?? true
+        commitThenPush = defaults.bool(forKey: "commitThenPush")
         prominentScrollbars = defaults.bool(forKey: "prominentScrollbars")
         showMinimap = defaults.bool(forKey: "showMinimap")
         let autoFetch = defaults.object(forKey: "autoFetchMinutes") as? Int ?? 10
@@ -339,13 +384,17 @@ final class Settings {
         let depth = defaults.object(forKey: "scanDepth") as? Int ?? Self.defaultScanDepth
         scanDepth = Self.scanDepths.contains(depth) ? depth : Self.defaultScanDepth
         projectsHeight = (defaults.object(forKey: "projectsHeight") as? Double).map { max(0, $0) }
-        projectTabs = defaults.bool(forKey: "projectTabs")
+        projectPlace = defaults.string(forKey: "projectPlace").flatMap(ProjectPlace.init) ?? (defaults.bool(forKey: "projectTabs") ? .tabs : .list)
+        projectOrder = ProjectOrder(rawValue: defaults.string(forKey: "projectOrder") ?? "") ?? .manual
         authorAvatars = AuthorAvatars(rawValue: defaults.string(forKey: "authorAvatars") ?? "") ?? .github
+        branchDoubleClick = BranchDoubleClick(rawValue: defaults.string(forKey: "branchDoubleClick") ?? "") ?? .checkout
+        notifyCommandEnd = defaults.bool(forKey: "notifyCommandEnd")
         logDetailsHeight = (defaults.object(forKey: "logDetailsHeight") as? Double).map { max(0, $0) }
         logMessageHeight = (defaults.object(forKey: "logMessageHeight") as? Double).map { max(0, $0) }
         logDetails = LogDetails(rawValue: defaults.string(forKey: "logDetails") ?? "") ?? .all
         treeOpenApp = defaults.string(forKey: "treeOpenApp").flatMap { $0.isEmpty ? nil : $0 }
         gitGraphMaximized = defaults.bool(forKey: "gitGraphMaximized")
+        gitGraphBranches = defaults.object(forKey: "gitGraphBranches") as? Bool ?? true
         gitGraphBranchesWidth = (defaults.object(forKey: "gitGraphBranchesWidth") as? Double).map { max(0, $0) }
         gitGraphDetails = defaults.object(forKey: "gitGraphDetails") as? Bool ?? true
         gitGraphDetailsWidth = (defaults.object(forKey: "gitGraphDetailsWidth") as? Double).map { max(0, $0) }
@@ -365,8 +414,10 @@ final class Settings {
         terminalShell = defaults.string(forKey: "terminalShell").flatMap { $0.isEmpty ? nil : $0 }
         projectScripts = (defaults.dictionary(forKey: "projectScripts") as? [String: [[String: String]]] ?? [:])
             .mapValues { $0.compactMap(ProjectScript.init(plist:)) }
+        globalScripts = (defaults.array(forKey: "globalScripts") as? [[String: String]] ?? []).compactMap(ProjectScript.init(plist:))
         projectNames = (defaults.dictionary(forKey: "projectNames") as? [String: String] ?? [:]).filter { !$0.value.isEmpty }
         branchFavorites = defaults.dictionary(forKey: "branchFavorites") as? [String: [String: Bool]] ?? [:]
+        branchFolds = defaults.dictionary(forKey: "branchFolds") as? [String: [String]] ?? [:]
         terminalTabs = (defaults.array(forKey: "terminalTabs") as? [[String: Any]])?.compactMap(SavedTerminalTab.init(plist:))
         shortcuts = defaults.dictionary(forKey: "shortcuts") as? [String: String] ?? [:]
     }
@@ -399,6 +450,8 @@ final class Settings {
         defaults.set(listHeight, forKey: "listHeight")
         defaults.set(sidebarHeight, forKey: "sidebarHeight")
         defaults.set(columnWidth, forKey: "columnWidth")
+        defaults.set(graphHeight, forKey: "graphHeight")
+        defaults.set(graphFolded, forKey: "graphFolded")
         defaults.set(layout.rawValue, forKey: "layout")
         defaults.set(shortcuts, forKey: "shortcuts")
         // The keys before the floor plans, see init.
@@ -407,6 +460,8 @@ final class Settings {
         defaults.set(sidebarVisible, forKey: "sidebarVisible")
         defaults.set(listVisible, forKey: "listVisible")
         defaults.set(viewerVisible, forKey: "viewerVisible")
+        defaults.set(graphVisible, forKey: "graphVisible")
+        defaults.set(treeInList, forKey: "treeInList")
         defaults.set(terminalVisible, forKey: "terminalVisible")
         defaults.set(commitBoxHeight, forKey: "commitBoxHeight")
         defaults.set(commitBoxWidth, forKey: "commitBoxWidth")
@@ -415,20 +470,28 @@ final class Settings {
         defaults.set(showIgnoredFiles, forKey: "showIgnoredFiles")
         defaults.set(useStagingArea, forKey: "useStagingArea")
         defaults.set(confirmCommitPush, forKey: "confirmCommitPush")
+        defaults.set(commitThenPush, forKey: "commitThenPush")
         defaults.set(prominentScrollbars, forKey: "prominentScrollbars")
         defaults.set(showMinimap, forKey: "showMinimap")
         defaults.set(autoFetchMinutes, forKey: "autoFetchMinutes")
         defaults.set(scanDepth, forKey: "scanDepth")
         defaults.set(projectsHeight, forKey: "projectsHeight")  // nil removes the key
-        defaults.set(projectTabs, forKey: "projectTabs")
+        defaults.set(projectPlace.rawValue, forKey: "projectPlace")
+        // What versions before 0.54 read.
+        defaults.set(projectPlace == .tabs, forKey: "projectTabs")
+        defaults.set(projectOrder.rawValue, forKey: "projectOrder")
         defaults.set(authorAvatars.rawValue, forKey: "authorAvatars")
+        defaults.set(branchDoubleClick.rawValue, forKey: "branchDoubleClick")
+        defaults.set(notifyCommandEnd, forKey: "notifyCommandEnd")
         defaults.set(logDetailsHeight, forKey: "logDetailsHeight")
         defaults.set(logMessageHeight, forKey: "logMessageHeight")  // nil removes the key
         defaults.set(logDetails.rawValue, forKey: "logDetails")
         defaults.set(treeOpenApp, forKey: "treeOpenApp")  // nil removes the key
         defaults.set(branchFavorites, forKey: "branchFavorites")
+        defaults.set(branchFolds, forKey: "branchFolds")
         if let terminalTabs { defaults.set(terminalTabs.map(\.plist), forKey: "terminalTabs") }
         defaults.set(gitGraphMaximized, forKey: "gitGraphMaximized")
+        defaults.set(gitGraphBranches, forKey: "gitGraphBranches")
         defaults.set(gitGraphBranchesWidth, forKey: "gitGraphBranchesWidth")  // nil removes the key
         defaults.set(gitGraphDetails, forKey: "gitGraphDetails")
         defaults.set(gitGraphDetailsWidth, forKey: "gitGraphDetailsWidth")
@@ -445,6 +508,7 @@ final class Settings {
         defaults.set(networkProxy, forKey: "networkProxy")
         defaults.set(terminalShell, forKey: "terminalShell")
         defaults.set(projectScripts.mapValues { $0.map(\.plist) }, forKey: "projectScripts")
+        defaults.set(globalScripts.map(\.plist), forKey: "globalScripts")
         defaults.set(projectNames, forKey: "projectNames")
         // Not the language: it is written when chosen, so that quitting never puts back a stale one over a
         // choice made since in System Settings.
@@ -454,6 +518,8 @@ final class Settings {
     var layoutSizes: WindowLayout.Sizes {
         var sizes = WindowLayout.Sizes()
         for key in WindowLayout.SizeKey.allCases { sizes[key] = self[size: key] }
+        // Folded, the docked graph is as low as it goes: its toolbar.
+        if graphFolded { sizes[.graphHeight] = 0 }
         return sizes
     }
 
@@ -467,6 +533,7 @@ final class Settings {
             case .terminalWidth: terminalWidth
             case .sidebarHeight: sidebarHeight
             case .columnWidth: columnWidth
+            case .graphHeight: graphHeight
             }
         }
         set {
@@ -478,6 +545,7 @@ final class Settings {
             case .terminalWidth: terminalWidth = newValue
             case .sidebarHeight: sidebarHeight = newValue
             case .columnWidth: columnWidth = newValue
+            case .graphHeight: graphHeight = newValue
             }
         }
     }

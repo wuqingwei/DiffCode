@@ -1,10 +1,14 @@
 //! Branches, remotes, git's interrupted operations and conflicts. Each runs git as the user would in a terminal;
-//! nothing here forces anything (no `--force`, no `reset --hard`).
+//! nothing here forces anything (no `--force`, no `reset --hard`), but for taking one side of a conflict, which drops
+//! what the file has.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::git::{self, cmd, parse_log, run, run_string, Commit, Result, LOG_FORMAT};
+use crate::git::{self, cmd, parse_log, run, run_string, ChangeKind, Commit, FileChange, Result, LOG_FORMAT};
 use crate::lang::l;
+use crate::submodule::{self, Obstacle};
+use crate::working_tree::Failure;
 
 /// What git is in the middle of: a merge, rebase, cherry-pick or revert that stopped for the user to resolve conflicts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,21 +59,38 @@ pub fn git_directory(dir: &Path) -> Option<PathBuf> {
 
 const OPERATION_MARKERS: [&str; 5] = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
 
-/// What git is in the middle of, from the marker files it keeps in its directory. On another computer (#13) one
-/// command looks for every marker.
+/// What git is in the middle of, from the marker files it keeps in its directory.
 pub fn operation(git_directory: &Path) -> Option<RepoOperation> {
+    state(git_directory).0
+}
+
+/// Prints the linked work trees whose folders are there, as git keeps them in its directory (`worktrees/<name>/gitdir`
+/// names the `.git` file of one, from there when it is not a whole path).
+const LOOK_FOR_WORKTREES: &str = r#"for n in worktrees/*/gitdir; do
+  [ -f "$n" ] || continue
+  g=
+  IFS= read -r g <"$n"
+  case $g in /*|[A-Za-z]:*) at=$g;; *) at=${n%/gitdir}/$g;; esac
+  [ -e "$at" ] && printf 'worktree %s\n' "$g"
+done"#;
+
+/// `operation`; and, on another computer (#13), the linked work trees git has there (#166), as text that changes when
+/// one comes, goes or moves. A folder there cannot be watched, and one command looks for all of it: a new work tree is
+/// noticed at the next look, without a round trip of its own. None for the second here, or when it could not be asked.
+pub fn state(git_directory: &Path) -> (Option<RepoOperation>, Option<String>) {
     let Some(at) = crate::ssh::location(git_directory) else {
-        return operation_from(|name| git_directory.join(name).exists());
+        return (operation_from(|name| git_directory.join(name).exists()), None);
     };
     let script = format!(
-        "cd -- {} || exit 3; for n in {}; do [ -e \"$n\" ] && echo \"$n\"; done; exit 0",
+        "cd -- {} || exit 3\nfor n in {}; do [ -e \"$n\" ] && echo \"$n\"; done\n{LOOK_FOR_WORKTREES}\nexit 0",
         crate::ssh::quote(&at.path),
         OPERATION_MARKERS.join(" ")
     );
-    let reply = crate::ssh::run(&at.target, &script, None).ok().filter(|r| r.status == 0)?;
+    let Some(reply) = crate::ssh::run(&at.target, &script, None).ok().filter(|r| r.status == 0) else { return (None, None) };
     let text = reply.output_text();
     let found: Vec<&str> = text.lines().collect();
-    operation_from(|name| found.contains(&name))
+    let worktrees: Vec<&str> = found.iter().filter_map(|line| line.strip_prefix("worktree ")).collect();
+    (operation_from(|name| found.contains(&name)), Some(worktrees.join("\n")))
 }
 
 fn operation_from(exists: impl Fn(&str) -> bool) -> Option<RepoOperation> {
@@ -215,8 +236,32 @@ pub fn fetch(dir: &Path, cancel: Option<&git::CancelToken>) -> Result<()> {
     c.run().map(|_| ())
 }
 
+/// A branch on a remote: "origin", "feature/login".
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RemoteBranch {
+    pub remote: String,
+    pub branch: String,
+}
+
+impl RemoteBranch {
+    pub fn new(remote: impl Into<String>, branch: impl Into<String>) -> Self {
+        RemoteBranch { remote: remote.into(), branch: branch.into() }
+    }
+
+    /// "origin/feature/login", as git writes it.
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.remote, self.branch)
+    }
+
+    /// Where the last fetch left it.
+    pub fn full_ref(&self) -> String {
+        format!("refs/remotes/{}/{}", self.remote, self.branch)
+    }
+}
+
 /// - `autostash`: puts local changes aside first and back afterwards.
-pub fn pull(mode: PullMode, autostash: bool, dir: &Path, cancel: Option<&git::CancelToken>) -> Result<()> {
+/// - `source`: the branch to pull (#143); None for the one the current branch follows.
+pub fn pull(mode: PullMode, autostash: bool, source: Option<&RemoteBranch>, dir: &Path, cancel: Option<&git::CancelToken>) -> Result<()> {
     let mut args = vec!["pull", "--quiet"];
     match mode {
         PullMode::Configured => {}
@@ -229,6 +274,10 @@ pub fn pull(mode: PullMode, autostash: bool, dir: &Path, cancel: Option<&git::Ca
     }
     if autostash {
         args.push("--autostash");
+    }
+    let from = source.map(|s| format!("refs/heads/{}", s.branch));
+    if let (Some(source), Some(from)) = (source, &from) {
+        args.extend([source.remote.as_str(), from.as_str()]);
     }
     let mut c = cmd(dir, args).env("GIT_EDITOR", "true").env("GIT_MERGE_AUTOEDIT", "no");
     if let Some(t) = cancel {
@@ -353,8 +402,22 @@ pub enum ConflictSide {
 }
 
 impl ConflictSide {
-    pub fn flag(self) -> &'static str {
-        if self == ConflictSide::Ours { "--ours" } else { "--theirs" }
+    /// The number git's index keeps this side's version under.
+    fn stage(self) -> &'static str {
+        if self == ConflictSide::Ours { "2" } else { "3" }
+    }
+}
+
+/// Which sides of a conflict have the file: they can also clash over one that either deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ConflictSides {
+    pub ours: bool,
+    pub theirs: bool,
+}
+
+impl ConflictSides {
+    pub fn has(self, side: ConflictSide) -> bool {
+        if side == ConflictSide::Ours { self.ours } else { self.theirs }
     }
 }
 
@@ -365,10 +428,89 @@ pub fn mark_resolved(paths: &[String], dir: &Path) -> Result<()> {
     run(dir, args).map(|_| ())
 }
 
-/// Resolves a file in conflict by taking one side whole.
-pub fn take_side(side: ConflictSide, path: &str, dir: &Path) -> Result<()> {
-    run(dir, ["--literal-pathspecs", "checkout", side.flag(), "--", path])?;
-    mark_resolved(&[path.to_string()], dir)
+/// A version of a file that clashed, as the index keeps it.
+struct Version {
+    path: String,
+    /// The side it is of: 1 for the common ancestor, 2 for HEAD, 3 for what comes in.
+    stage: String,
+    mode: String,
+    blob: String,
+}
+
+/// Has the index list the versions of files in conflict.
+const IN_CONFLICT: &str = "--unmerged";
+/// The same for files that were in conflict and were added since: git keeps them until the next checkout or merge.
+const ADDED_SINCE: &str = "--resolve-undo";
+
+/// The versions of the file at `path`, or of all files.
+fn versions(which: &str, path: Option<&str>, dir: &Path) -> Result<Vec<Version>> {
+    let mut args = vec!["--literal-pathspecs", "ls-files", which, "--full-name", "-z"];
+    args.extend(path.iter().flat_map(|path| ["--", path]));
+    let data = run(dir, args)?;
+    let version = |entry: String| {
+        // "<mode> <blob> <side>\t<path>"
+        let (version, path) = entry.split_once('\t')?;
+        let mut fields = version.split(' ').map(str::to_string);
+        Some(Version { mode: fields.next()?, blob: fields.next()?, stage: fields.next()?, path: path.to_string() })
+    };
+    Ok(crate::util::split_nul(&data).into_iter().filter_map(version).collect())
+}
+
+/// Finds the files among `changes` that were in conflict in the merge going on and were added since. Git takes them for
+/// resolved, but either side can still be taken whole (discussion 156).
+pub fn note_added_conflicts(changes: &mut [FileChange], dir: &Path) {
+    if changes.iter().all(|c| c.kind == ChangeKind::Conflicted) {
+        return;
+    }
+    let mut found: HashMap<String, ConflictSides> = HashMap::new();
+    for version in versions(ADDED_SINCE, None, dir).unwrap_or_default() {
+        let sides = found.entry(version.path).or_default();
+        sides.ours |= version.stage == ConflictSide::Ours.stage();
+        sides.theirs |= version.stage == ConflictSide::Theirs.stage();
+    }
+    for change in changes.iter_mut().filter(|c| c.kind != ChangeKind::Conflicted) {
+        change.conflict = found.get(&change.path).copied();
+    }
+}
+
+/// Resolves a file in conflict by taking one side whole: its version, or no file where that side deleted it. Also for one
+/// that was added since, as often as one likes.
+pub fn take_side(side: ConflictSide, path: &str, dir: &Path) -> std::result::Result<(), Failure> {
+    let mut known = versions(IN_CONFLICT, Some(path), dir)?;
+    // A commit does not make git forget them: they count only while the merge is going on.
+    if known.is_empty() && git_directory(dir).is_some_and(|directory| state(&directory).0.is_some()) {
+        known = versions(ADDED_SINCE, Some(path), dir)?;
+    }
+    if known.is_empty() {
+        return Err(Failure::new(l("It is not in conflict any more.", "它已经不在冲突中了。")));
+    }
+    let version = known.iter().find(|v| v.stage == side.stage());
+    let is_submodule = known.iter().any(|v| v.mode == "160000");
+    // A submodule that is checked out moves along, unless it is there already.
+    let place = if is_submodule { submodule::place(path, dir) } else { None };
+    let moves = place.filter(|place| version.is_none_or(|v| v.blob != place.commit));
+    if moves.as_ref().is_some_and(|place| place.has_changes) {
+        return Err(Failure::new(Obstacle::ChangesInside.message(crate::util::file_name(path))));
+    }
+    let Some(version) = version else {
+        let mut args = vec!["--literal-pathspecs", "rm", "--quiet", "--ignore-unmatch"];
+        // A submodule goes only when nothing in it would be lost: git looks, unless it is forced.
+        if !is_submodule {
+            args.push("--force");
+        }
+        args.extend(["--", path]);
+        run(dir, args)?;
+        return Ok(());
+    };
+    run(dir, ["update-index", "--add", "--cacheinfo", &format!("{},{},{path}", version.mode, version.blob)])?;
+    if !is_submodule {
+        run(dir, ["--literal-pathspecs", "checkout", "--", path])?;
+    } else if moves.is_some() {
+        if let Some(failure) = submodule::follow(path, dir).1 {
+            return Err(failure);
+        }
+    }
+    Ok(())
 }
 
 /// Whether `data` still has git's conflict markers in it (a line starting with `<<<<<<< ` or `>>>>>>> `).
@@ -533,9 +675,105 @@ mod tests {
         assert_eq!(overwritten_files(msg), vec!["a.kt", "b.kt"]);
     }
 
-    // MARK: Updating a branch that is not checked out
-
     use crate::working_tree::tests::{repo, sh};
+
+    // MARK: Taking one side of a conflict whole
+
+    /// The files both sides of a merge changed, with the sides that still have them. A name can hold what git's own
+    /// lists are put together with.
+    const CLASHING: [(&str, bool, bool); 4] =
+        [("both.txt", true, true), ("new, in both.txt", true, true), ("gone here.txt", false, true), ("gone there.txt", true, false)];
+
+    /// A merge that stopped at a conflict of each kind, with a file that merged by itself.
+    fn clash() -> tempfile::TempDir {
+        let work = repo();
+        let root = work.path();
+        let commit = |message: &str| {
+            sh(root, &["add", "-A"]);
+            sh(root, &["commit", "-q", "-m", message]);
+        };
+        let start = ["both.txt", "gone here.txt", "gone there.txt", "clean.txt"];
+        start.iter().for_each(|path| std::fs::write(root.join(path), format!("{path} at the start\n")).unwrap());
+        commit("Start");
+        // One side's version of each file, or none.
+        let write = |side: &str, has: fn(&(&str, bool, bool)) -> bool| {
+            for file in &CLASHING {
+                let path = root.join(file.0);
+                if has(file) {
+                    std::fs::write(path, format!("{side}\n")).unwrap();
+                } else if path.exists() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        };
+        sh(root, &["checkout", "-q", "-b", "other"]);
+        write("theirs", |file| file.2);
+        std::fs::write(root.join("clean.txt"), "theirs\n").unwrap();
+        commit("Theirs");
+        sh(root, &["checkout", "-q", "main"]);
+        write("ours", |file| file.1);
+        commit("Ours");
+        assert!(run(root, ["merge", "-q", "other"]).is_err(), "it stops at the conflicts");
+        work
+    }
+
+    /// Checks each changed file: its kind, and the sides that have it when it is or was in conflict.
+    #[track_caller]
+    fn check_conflicts(root: &Path, expected: &[(&str, ChangeKind, Option<ConflictSides>)]) {
+        let status = git::status(root, git_directory(root).as_deref()).unwrap();
+        let mut found: Vec<_> = status.changes.iter().map(|c| (c.path.as_str(), c.kind, c.conflict)).collect();
+        found.sort_by_key(|file| file.0);
+        assert_eq!(found, expected);
+    }
+
+    /// Takes a side whole, and checks that the file is that side's, on disk and for git.
+    #[track_caller]
+    fn check_taking(side: ConflictSide, (path, ours, theirs): (&str, bool, bool), root: &Path) {
+        take_side(side, path, root).unwrap();
+        let (text, has) = if side == ConflictSide::Ours { ("ours\n", ours) } else { ("theirs\n", theirs) };
+        assert_eq!(std::fs::read_to_string(root.join(path)).ok().as_deref(), has.then_some(text), "{path} on disk");
+        assert_eq!(run_string(root, ["show", &format!(":0:{path}")]).ok().as_deref(), has.then_some(text), "{path} in the index");
+        assert_eq!(sh(root, &["ls-files", "--unmerged", "--", path]), "");
+    }
+
+    #[test]
+    fn either_side_can_be_taken_whole_until_the_merge_is_done() {
+        if !git::is_available() {
+            return;
+        }
+        use ChangeKind::*;
+        use ConflictSide::{Ours, Theirs};
+        // As the merge left them, and once each was added as it is.
+        for added in [false, true] {
+            let work = clash();
+            let root = work.path();
+            if added {
+                sh(root, &["add", "-A"]);
+                // The one gone there is as HEAD has it now, so it is no change at all.
+                let (both, there) = (Some(ConflictSides { ours: true, theirs: true }), Some(ConflictSides { ours: false, theirs: true }));
+                let list = [("both.txt", Modified, both), ("clean.txt", Modified, None), ("gone here.txt", Added, there), ("new, in both.txt", Modified, both)];
+                check_conflicts(root, &list);
+            } else {
+                let mut list = CLASHING.map(|(path, ours, theirs)| (path, Conflicted, Some(ConflictSides { ours, theirs }))).to_vec();
+                list.push(("clean.txt", Modified, None));
+                list.sort_by_key(|file| file.0);
+                check_conflicts(root, &list);
+            }
+            for file in CLASHING {
+                for side in [Theirs, Ours, Theirs] {
+                    check_taking(side, file, root);
+                }
+            }
+            // A merge that is done is done, though git still remembers what clashed.
+            sh(root, &["commit", "-q", "-m", "Merged"]);
+            std::fs::write(root.join("both.txt"), "later\n").unwrap();
+            check_conflicts(root, &[("both.txt", Modified, None)]);
+            assert!(take_side(Ours, "both.txt", root).is_err());
+            assert_eq!(std::fs::read_to_string(root.join("both.txt")).unwrap(), "later\n");
+        }
+    }
+
+    // MARK: Updating a branch that is not checked out
 
     /// A work repository on main with a feature branch, both pushed to a bare origin (in the second folder) and
     /// followed from there.

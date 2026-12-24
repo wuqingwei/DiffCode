@@ -20,6 +20,20 @@ use crate::platform::FileKind;
 impl App {
     // MARK: Tags
 
+    /// "New Tag…" (#158): at the commit that is checked out. The Log's and the graph's menus tag any other.
+    pub fn new_tag_at_head(&mut self) {
+        let Some(id) = self.selected else { return };
+        let Some(url) = self.project(id).map(|p| p.url.clone()) else { return };
+        self.jobs.spawn(
+            move || history::commit("HEAD", &url),
+            move |app: &mut App, head: Option<Commit>| match head {
+                Some(commit) => app.new_tag(commit, id),
+                None if app.project(id).is_some_and(|p| p.status.is_initial) => app.show_toast(l("There are no commits yet", "还没有提交")),
+                None => app.show_toast(l("Could not read the last commit", "无法读取上次提交")),
+            },
+        );
+    }
+
     /// "New Tag Here…": a tag with just a name, as the IDE's; it can go to the remote straight away.
     pub fn new_tag(&mut self, commit: Commit, id: ProjectId) {
         let Some(url) = self.project(id).map(|p| p.url.clone()) else { return };
@@ -269,21 +283,23 @@ impl App {
             move |app: &mut App, plan: Plan| {
                 let local = r.short_name.clone();
                 let Some((remote_name, branch, follows)) = plan.target else {
-                    app.show_toast(if plan.remotes.is_empty() {
-                        l("This repository has no remote to push to", "这个仓库没有可推送的远程")
+                    if plan.remotes.is_empty() {
+                        app.show_toast(l("This repository has no remote to push to", "这个仓库没有可推送的远程"));
                     } else {
-                        l("Several remotes and no upstream · push once in a terminal to pick one", "有多个远程且没有上游 · 请先在终端里推送一次以选定远程")
-                    });
+                        app.pick_remote_branch(super::push_targets::RemoteBranchUse::Push { local }, id);
+                    }
                     return;
                 };
                 let destination = format!("{remote_name}/{branch}");
                 if follows {
                     if r.behind > 0 {
-                        app.show_toast(lf!("{destination} has commits {local} doesn't · update {local} first", "{destination} 有 {local} 没有的提交 · 请先更新 {local}"));
+                        let text = lf!("{destination} has commits {local} doesn't · update {local} first", "{destination} 有 {local} 没有的提交 · 请先更新 {local}");
+                        app.show_nothing_to_push(text, local, id);
                         return;
                     }
                     if plan.commits.is_empty() {
-                        app.show_toast(lf!("Nothing to push · {local} is level with {destination}", "没有要推送的提交 · {local} 与 {destination} 一致"));
+                        let text = lf!("Nothing to push · {local} is level with {destination}", "没有要推送的提交 · {local} 与 {destination} 一致");
+                        app.show_nothing_to_push(text, local, id);
                         return;
                     }
                 }
@@ -304,8 +320,10 @@ impl App {
                 }
                 // The commits and the files they change (#96), and a way to look at the changes in the Log first.
                 let base = follows.then(|| format!("refs/remotes/{destination}"));
-                let pushed = super::push_review::PushedCommits::new(&plan.commits, &r.name, base.as_deref(), &local, &destination);
+                let pushed = super::push_review::PushedCommits::new(&plan.commits, &r.name, base.as_deref(), &local, &destination)
+                    .pushing(&local, remote::RemoteBranch::new(&remote_name, &branch));
                 app.offer_push_review(&mut request, &plan.commits, &plan.files, pushed, id);
+                request.target = Some(App::push_target(&destination, &local, id));
                 let request = request.confirm(move |app| {
                     let (l2, rm, b) = (local.clone(), remote_name.clone(), branch.clone());
                     app.run_activity(

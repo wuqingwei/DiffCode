@@ -29,7 +29,7 @@ impl TabContent {
                 TabContent::Live(request.path.clone())
             }
             Source::Staged { .. } => TabContent::Staged(request.path.clone()),
-            Source::Worktree { .. } | Source::Commit { .. } | Source::Revision { .. } => TabContent::Fixed(request.clone()),
+            Source::Worktree { .. } | Source::Commit { .. } | Source::Revision { .. } | Source::Folders { .. } => TabContent::Fixed(request.clone()),
         }
     }
 
@@ -509,7 +509,6 @@ impl App {
 
     /// The tab's file, picked in the tree with its folders opened.
     pub fn reveal_viewer_tab_in_tree(&mut self, id: ProjectId, path: &str) {
-        self.sidebar_visible = true;
         if self.project_mut(id).is_some_and(|p| p.reveal_in_tree(path, true)) {
             self.focus_tree();
         } else {

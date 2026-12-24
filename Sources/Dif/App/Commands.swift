@@ -5,6 +5,15 @@ final class ClosureMenuItem: NSMenuItem, NSMenuItemValidation {
     private var handler: (() -> Void)?
     /// Whether it can run now. A disabled item also lets its key through to the view that has the keyboard.
     var enabledWhen: (() -> Bool)?
+    /// Whether it can run, for a menu made anew each time it opens. `isEnabled` alone does not last: AppKit asks every
+    /// item again as the menu opens (`validateMenuItem`), and sets it to the answer.
+    var isAvailable: Bool {
+        get { enabledWhen?() ?? true }
+        set {
+            isEnabled = newValue
+            enabledWhen = { newValue }
+        }
+    }
 
     convenience init(_ title: String, key: String = "", modifiers: NSEvent.ModifierFlags = [], handler: @escaping () -> Void) {
         self.init(title: title, action: #selector(fire), keyEquivalent: key)
@@ -60,6 +69,24 @@ struct AppCommand: Identifiable {
 
     /// Its keys are handled outside the menu (double Shift, ⌫ in a list), so they can't be changed (#74).
     var isFixed: Bool { shortcutLabel != nil }
+
+    /// Where a name has what was typed (in lower case): 0 where it begins with it, 1 where a word in it does, 2 only
+    /// inside a word, nil nowhere. Chinese sets no words apart, so there it always begins one.
+    static func place(of typed: String, in name: String) -> Int? {
+        func isLatin(_ character: Character?) -> Bool {
+            character.map { $0.isASCII && ($0.isLetter || $0.isNumber) } ?? false
+        }
+        let name = name.lowercased()
+        if name.hasPrefix(typed) { return 0 }
+        var place: Int?
+        var rest = name.startIndex..<name.endIndex
+        while let hit = name.range(of: typed, range: rest) {
+            guard isLatin(typed.first), isLatin(name[..<hit.lowerBound].last) else { return 1 }
+            place = 2
+            rest = name.index(after: hit.lowerBound)..<name.endIndex
+        }
+        return place
+    }
 
     func matches(key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
         !key.isEmpty && self.key == key && self.modifiers == modifiers
@@ -166,6 +193,13 @@ extension AppStore {
             // A folder's repositories in a window of their own, leaving this window's list as it is (#27).
             AppCommand(id: "project.openWindow", title: L("Open Folder in New Window…", "在新窗口中打开文件夹…"), symbol: "macwindow.badge.plus",
                        group: .file) { [weak self] in self?.presentOpenFolderWindow() },
+            // Two texts pasted or typed, in a window of their own (#135).
+            AppCommand(id: "file.compareText", title: L("Compare Text…", "比较文本…"), symbol: "arrow.left.arrow.right", group: .file,
+                       key: "n", modifiers: [.command, .option]) { [weak self] in self?.presentTextComparison() },
+            // Two folders, file by file, in a window of their own (#146).
+            AppCommand(id: "file.compareFolders", title: L("Compare Folders…", "比较文件夹…"), symbol: "folder", group: .file) { [weak self] in
+                self?.presentFolderComparison()
+            },
             AppCommand(id: "git.refresh", title: L("Refresh", "刷新"), symbol: "arrow.clockwise", group: .file,
                        key: "r", modifiers: .command) { [weak self] in self?.refreshCurrent() },
             // The name the project on screen goes by in DiffCode (#127); its folder keeps its own.
@@ -224,6 +258,14 @@ extension AppStore {
                        group: .view) { [weak self] in self?.toggleViewer() },
             AppCommand(id: "view.maximize", title: L("Diff Only", "只看 diff"), symbol: "arrow.up.left.and.arrow.down.right",
                        group: .view, key: KeyLabel.function(12), modifiers: [.command, .shift]) { [weak self] in self?.toggleMaximizeViewer() },
+            // Above Changes and the diff (#165), and the file tree beside Changes and Log (#167).
+            AppCommand(id: "view.graph", title: L("Pin or Unpin the Git Graph", "固定 / 取消固定 Git 树"), symbol: "pin", group: .view,
+                       isEnabled: { [weak self] in self?.availableRegions.contains(.graph) == true }) { [weak self] in self?.toggleGraph() },
+            AppCommand(id: "view.treePlace", title: L("Move the File Tree: Sidebar / Tab Beside Changes", "切换文件树的位置：侧边栏 / 变更旁的标签"),
+                       symbol: "folder", group: .view) { [weak self] in
+                guard let self else { return }
+                self.setTreeInList(!self.settings.treeInList)
+            },
             // No key of its own: ⌘W closes the window or the terminal's tab. One can be given in Settings (#74).
             // With files open in tabs (#120), the tab on screen.
             AppCommand(id: "view.closeFile", title: L("Close File", "关闭文件"), symbol: "xmark", group: .view,
@@ -258,6 +300,11 @@ extension AppStore {
                 self.settings.flatList.toggle()
                 self.settings.save()
             },
+            // The projects' list (#132), as its header's buttons do; during a search, what the search found.
+            AppCommand(id: "projects.expandAll", title: L("Expand All Projects", "全部展开项目"), symbol: "arrow.up.and.line.horizontal.and.arrow.down",
+                       group: .view, isEnabled: { [weak self] in self?.canExpandAllProjects == true }) { [weak self] in self?.expandAllProjects() },
+            AppCommand(id: "projects.collapseAll", title: L("Collapse All Projects", "全部折叠项目"), symbol: "arrow.down.and.line.horizontal.and.arrow.up",
+                       group: .view, isEnabled: { [weak self] in self?.canCollapseAllProjects == true }) { [weak self] in self?.collapseAllProjects() },
             AppCommand(id: "view.fontUp", title: L("Increase Font Size", "增大字号"), symbol: "textformat.size.larger", group: .view,
                        key: ".", modifiers: [.control, .shift], separatorBefore: true) { viewer.changeFontSize(by: 1) },
             AppCommand(id: "view.fontDown", title: L("Decrease Font Size", "减小字号"), symbol: "textformat.size.smaller", group: .view,
@@ -336,13 +383,16 @@ extension AppStore {
                        key: "]", modifiers: [.command, .option]) { [weak self] in self?.selectProject(offset: 1) },
             AppCommand(id: "nav.prevProject", title: L("Previous Project", "上一个项目"), symbol: "chevron.up.square", group: .navigate,
                        key: "[", modifiers: [.command, .option]) { [weak self] in self?.selectProject(offset: -1) },
+            // No key of its own: one can be given in Settings (#155).
+            AppCommand(id: "nav.searchProjects", title: L("Search Projects…", "搜索项目…"), symbol: "magnifyingglass", group: .navigate,
+                       isEnabled: { [weak self] in self?.projects.isEmpty == false }) { [weak self] in self?.searchProjects() },
             // As in a browser, while the projects show as tabs (#64); else the keys go on to the view with the keyboard.
             AppCommand(id: "nav.nextTab", title: L("Next Project Tab", "下一个项目标签"), symbol: "chevron.right.square", group: .navigate,
                        key: KeyLabel.rightArrow, modifiers: [.command, .option],
-                       isEnabled: { [weak self] in self?.usesTabs == true }) { [weak self] in self?.selectTab(offset: 1) },
+                       isEnabled: { [weak self] in self?.hasProjectTabs == true }) { [weak self] in self?.selectTab(offset: 1) },
             AppCommand(id: "nav.prevTab", title: L("Previous Project Tab", "上一个项目标签"), symbol: "chevron.left.square", group: .navigate,
                        key: KeyLabel.leftArrow, modifiers: [.command, .option],
-                       isEnabled: { [weak self] in self?.usesTabs == true }) { [weak self] in self?.selectTab(offset: -1) },
+                       isEnabled: { [weak self] in self?.hasProjectTabs == true }) { [weak self] in self?.selectTab(offset: -1) },
             AppCommand(id: "help.keymap", title: L("Keymap…", "快捷键…"), symbol: "keyboard", group: .navigate,
                        key: "/", modifiers: .command, separatorBefore: true) { [weak self] in self?.present(.keymap) },
 
@@ -366,8 +416,8 @@ extension AppStore {
                        group: .git) { [weak self] in self?.undoLastCommit() },
             AppCommand(id: "git.push", title: L("Push…", "推送…"), symbol: "arrow.up", group: .git,
                        key: "k", modifiers: [.command, .shift], separatorBefore: true) { [weak self] in self?.push() },
-            AppCommand(id: "git.pull", title: L("Update Project (Pull)", "更新项目 (拉取)"), symbol: "arrow.down", group: .git) { [weak self] in
-                self?.pull()
+            AppCommand(id: "git.pull", title: L("Update Project (Pull)…", "更新项目 (拉取)…"), symbol: "arrow.down", group: .git) { [weak self] in
+                self?.askToPull()
             },
             AppCommand(id: "git.fetch", title: L("Fetch", "获取远程更新"), symbol: "arrow.triangle.2.circlepath", group: .git) { [weak self] in
                 self?.fetch()
@@ -381,6 +431,12 @@ extension AppStore {
             AppCommand(id: "git.renameBranch", title: L("Rename Current Branch…", "重命名当前分支…"), symbol: "pencil", group: .git) { [weak self] in
                 self?.renameCurrentBranch()
             },
+            // The word as well where the title is Chinese: 标签 is a tab too, and "tag" is what is typed in Find Action (#158).
+            AppCommand(id: "git.newTag", title: L("New Tag…", "新建标签 (Tag)…"), symbol: "tag", group: .git,
+                       isEnabled: { [weak self] in self?.currentProject != nil }) { [weak self] in self?.newTag() },
+            // As the IDE's Git ▸ Merge… (#133): pick a branch, tick git's options.
+            AppCommand(id: "git.merge", title: L("Merge…", "合并…"), symbol: "arrow.triangle.merge", group: .git,
+                       isEnabled: { [weak self] in self?.currentProject != nil }) { [weak self] in self?.showMergePicker() },
             // Git Flow (#116): a submenu of the Git menu; "Git Flow: …" in Find Action.
             AppCommand(id: "git.flow.init", title: L("Git Flow: Initialize…", "Git Flow：初始化…"), symbol: "arrow.triangle.branch",
                        group: .git, separatorBefore: true, submenu: "Git Flow", menuTitle: L("Initialize Git Flow…", "初始化 Git Flow…"),
@@ -494,16 +550,40 @@ extension AppStore {
         + editionCommands
     }
 
-    /// The current project's scripts (#121), for Find Action: not in the menu bar, nor given keys, as they come and go with
+    /// The scripts the current project runs (#121), for Find Action: not in the menu bar, nor given keys, as they come and go with
     /// the project.
     var scriptCommands: [AppCommand] {
         guard let project = currentProject, canRunScripts(in: project) else { return [] }
-        return scripts(of: project).map { script in
-            AppCommand(id: "script." + script.name, title: L("Run Script: \(script.name)", "运行脚本：\(script.name)"), symbol: "play",
+        return scripts(of: project).enumerated().map { index, script in
+            AppCommand(id: "script.\(index)." + script.name, title: L("Run Script: \(script.name)", "运行脚本：\(script.name)"), symbol: "play",
                        group: .terminal) { [weak self, weak project] in
                 if let self, let project { self.runScript(script, in: project) }
             }
         }
+    }
+
+    /// The commands a search in Find Action finds, for what was typed in lower case. In a Chinese interface their
+    /// English names count as well, as people know git's words ("push", "fetch"): `english` is the name of one found by
+    /// that alone, to be shown beside the other.
+    ///
+    /// First come the names that begin with what was typed, "Push…" before "Commit and Push…", then those in which a word
+    /// does, "New Tag…" before "Staging Area"; of those alike, the ones on screen before the English ones, and then as
+    /// the menus have them.
+    func commands(named typed: String) -> [(command: AppCommand, english: String?)] {
+        let offered = offeredCommands
+        var english: [String: String] = [:]
+        if Localization.isChinese {
+            let same = Localization.speaking(chinese: false) { offeredCommands }
+            english = Dictionary(same.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        }
+        var found = [[(command: AppCommand, english: String?)]](repeating: [], count: 6)
+        for command in offered {
+            let shown = AppCommand.place(of: typed, in: command.title).map { $0 * 2 }
+            let other = english[command.id].flatMap { AppCommand.place(of: typed, in: $0) }.map { $0 * 2 + 1 }
+            guard let place = [shown, other].compactMap({ $0 }).min() else { continue }
+            found[place].append((command, place == other ? english[command.id] : nil))
+        }
+        return found.flatMap { $0 }
     }
 
     /// The App Store edition reaches only the folders it was given.

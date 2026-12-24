@@ -33,9 +33,10 @@ impl App {
             }
             return;
         }
+        let files = self.shows_files_tab(id);
         let p = self.project_mut(id).expect("project");
-        if p.tab != ProjectTab::Changes {
-            p.tab = ProjectTab::Changes;
+        if p.tab != ProjectTab::Changes || files {
+            p.show_tab(ProjectTab::Changes);
             p.browsed_path = None;
             p.revision_view = None;
             p.follows_list = true;
@@ -107,6 +108,18 @@ impl App {
         let Some(id) = self.selected else { return };
         let on = !self.project(id).expect("project").amend;
         self.set_amend(on, id);
+    }
+
+    /// The commit button and Ctrl+Enter in the message: Commit, or Commit and Push where that was picked last (#121).
+    pub fn commit_as_usual(&mut self) {
+        self.commit_current(self.settings.commit_then_push);
+    }
+
+    /// A way to commit picked in the button's menu, which is what the button does from then on (#121).
+    pub fn commit_from_menu(&mut self, then_push: bool) {
+        self.settings.commit_then_push = then_push;
+        self.settings.save();
+        self.commit_current(then_push);
     }
 
     /// Commits the ticked files with the message typed below the list.
@@ -328,6 +341,7 @@ impl App {
         let Some(p) = self.project_mut(id) else { return };
         p.invalidate_files();
         p.log_stale = true;
+        p.graph_stale = true;
         p.refresh();
         if p.tab == ProjectTab::Log {
             p.load_log(true, 0, None);

@@ -37,13 +37,16 @@ fn is_name(text: &str) -> bool {
         && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = text.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 impl Target {
     /// None for anything ssh would not take as a destination.
     pub fn parse(text: &str) -> Option<Target> {
-        let mut rest = text.trim();
-        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("ssh://") {
-            rest = &rest[6..];
-        }
+        let text = text.trim();
+        let rest = strip_prefix_ignore_ascii_case(text, "ssh://").unwrap_or(text);
         let rest = rest.trim_end_matches('/');
         let (user, rest) = match rest.rfind('@') {
             Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
@@ -121,11 +124,11 @@ impl Location {
 /// The folder on another computer `path` stands for, if it is one.
 pub fn location(path: &Path) -> Option<Location> {
     let text = path.to_string_lossy();
-    if text.len() < 6 || !text[..4].eq_ignore_ascii_case("ssh:") {
+    if text.len() < 6 {
         return None;
     }
     // `ssh://`, or `ssh:\` after Windows' path code tidied it.
-    let rest = text[4..].trim_start_matches(['/', '\\']);
+    let rest = strip_prefix_ignore_ascii_case(&text, "ssh:")?.trim_start_matches(['/', '\\']);
     let split = rest.find(['/', '\\']).unwrap_or(rest.len());
     let target = Target::parse(&rest[..split])?;
     let mut inside = rest[split..].replace('\\', "/");
@@ -203,8 +206,7 @@ pub struct Typed {
 impl Typed {
     pub fn parse(text: &str) -> Option<Typed> {
         let line = text.trim();
-        let (host_part, mut path_part) = if line.len() >= 6 && line[..6].eq_ignore_ascii_case("ssh://") {
-            let rest = &line[6..];
+        let (host_part, mut path_part) = if let Some(rest) = strip_prefix_ignore_ascii_case(line, "ssh://") {
             let slash = rest.find('/').unwrap_or(rest.len());
             let mut path = rest[slash..].to_string();
             // `ssh://server/~/app` names a folder in the home folder, `ssh://pc/D:/code` one on a Windows drive.
@@ -412,6 +414,17 @@ pub fn config_arguments() -> Vec<String> {
     }
 }
 
+/// A shell of this computer that tests put in the place of ssh, running `script` before it.
+///
+/// It lives as long as the tests do, so on a Mac it first closes what it was not meant to get: a pipe is made there and
+/// kept from other programs in two steps, and a shell started by another test in between holds it open. Whoever reads
+/// that pipe to its end then waits for ever.
+#[doc(hidden)]
+pub fn stand_in_shell(script: &str) -> (PathBuf, Vec<String>) {
+    let close = if cfg!(target_os = "macos") { "for f in /dev/fd/*; do n=${f##*/}; [ \"$n\" -gt 2 ] && eval \"exec $n>&-\"; done; " } else { "" };
+    (PathBuf::from("/bin/sh"), vec!["-c".to_string(), format!("{close}{script}exec /bin/sh")])
+}
+
 /// ssh's arguments for `target`, up to the command to run there: no terminal, no questions asked, and a connection
 /// that is given up when the computer stops answering.
 fn ssh_arguments(target: &Target) -> Vec<String> {
@@ -443,7 +456,7 @@ fn launch(target: &Target, shell: &Shell) -> (PathBuf, Vec<String>) {
 /// the conversation from standard input, exactly as the commands are sent.
 fn shell_command(shell: &Shell) -> String {
     match shell {
-        Shell::Windows(command) => command.clone(),
+        Shell::Windows(bash) => windows_shell(bash),
         Shell::Posix => "exec /bin/sh".to_string(),
     }
 }
@@ -465,6 +478,47 @@ fn windows_shell(path: &str) -> String {
     format!("\"{path}\" -s")
 }
 
+/// Where Git for Windows puts its Git Bash, unless told otherwise.
+const USUAL_GIT_BASH: &str = "C:\\Program Files\\Git\\bin\\bash.exe";
+
+/// What ssh is told to run for a terminal in a folder there: the login shell of that computer, in that folder.
+///
+/// On a computer that runs Windows (#168) that is its Git Bash, which everything else there goes through too. An
+/// earlier connection says so, and where it is; before the first one (a terminal put back at launch) the folder's
+/// drive says so, and the Git Bash is looked for in the usual place. Without one there, it is the command prompt.
+///
+/// The line for `cmd.exe` has to survive a terminal. Windows starts a command in one through `conhost.exe`, which takes
+/// the line apart into words as a C program would, and puts it together again: quotes stay only around a word that has
+/// a space in it, and then around all of it. So every word here has its quotes around the whole, or none at all, and a
+/// bracket is a word of its own. No `%ProgramFiles%` either: it has no space, what it stands for has.
+pub fn terminal_command(at: &Location) -> String {
+    let known = shells().lock().unwrap().get(&at.target).cloned();
+    let bash = match known {
+        Some(Shell::Windows(bash)) => cmd_word(&bash),
+        None if is_drive_path(&at.path) => cmd_word(USUAL_GIT_BASH),
+        _ => return format!("cd -- {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", quote(&at.path)),
+    };
+    // A login bash of MSYS2's goes home unless told to stay in the folder it starts in; Git for Windows' stays.
+    format!("set CHERE_INVOKING=1& cd /d {} & if exist {bash} ( {bash} --login -i ) else cmd", cmd_word(&at.path))
+}
+
+/// A Windows path as one word for `cmd.exe`, as `terminal_command` needs it: in quotes when it has a space, else with a
+/// `^` before each character that means something there.
+fn cmd_word(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    if path.contains(' ') {
+        return format!("\"{path}\"");
+    }
+    let mut word = String::with_capacity(path.len());
+    for c in path.chars() {
+        if "&()^".contains(c) {
+            word.push('^');
+        }
+        word.push(c);
+    }
+    word
+}
+
 /// Opens each piece of input sent there: the line whose first two characters the shell loses. A comment, so that
 /// losing them costs nothing.
 const PAD: &str = "# padding: the first two characters of this line are lost on the way in\n";
@@ -474,7 +528,7 @@ const PAD: &str = "# padding: the first two characters of this line are lost on 
 enum Shell {
     /// `exec /bin/sh`: every Unix computer, and what is tried first everywhere.
     Posix,
-    /// Windows: the command that starts its Git Bash (see `windows_shell`).
+    /// Windows: where its Git Bash is (see `windows_shell`).
     Windows(String),
 }
 
@@ -645,15 +699,23 @@ const STALE_AFTER: Duration = Duration::from_secs(60);
 /// follow each other faster than this, so they still share a connection.
 const CLOSE_AFTER: Duration = Duration::from_millis(500);
 
-/// One ssh process and the shell it runs there. Used by one command at a time.
-struct Session {
-    target: Target,
+/// How long ssh may take to end by itself once a connection is closed.
+const CLOSING: Duration = Duration::from_secs(3);
+
+/// An ssh process and the pipes to it.
+struct Ssh {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+}
+
+/// One ssh process and the shell it runs there. Used by one command at a time.
+struct Session {
+    target: Target,
+    /// None once the connection has ended.
+    ssh: Option<Ssh>,
     pending: Vec<u8>,
     errors: Arc<Mutex<Vec<u8>>>,
-    alive: bool,
     /// By the wall clock, which counts the time the computer slept.
     last_used: std::time::SystemTime,
     /// How long it may wait for the next command: `STALE_AFTER`, or `CLOSE_AFTER`.
@@ -673,7 +735,11 @@ impl Session {
         let result = Self::start(target, &shell, timeout);
         // Only the first attempt on a computer is worth a second look, and only when it failed for the Windows
         // reason: a refused login or an unreachable host says nothing about the shell there.
-        let Err(error) = result else { return result };
+        let Err(error) = result else {
+            // Known from now on, for a terminal there: also a Windows computer whose `sshd` starts a bash by itself.
+            remember_shell(target, tried);
+            return result;
+        };
         if tried != Shell::Posix || error.kind != Kind::Remote {
             return Err(error);
         }
@@ -691,7 +757,7 @@ impl Session {
             }
             Some(Answer::NotWindows) | None => return Err(error),
         };
-        let shell = Shell::Windows(windows_shell(&bash));
+        let shell = Shell::Windows(bash);
         let result = Self::start(target, &shell, timeout);
         if result.is_ok() {
             remember_shell(target, shell);
@@ -729,20 +795,17 @@ impl Session {
         }
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let pid = child.id();
         let mut session = Session {
             target: target.clone(),
-            child,
-            stdin,
-            stdout,
+            ssh: Some(Ssh { child, stdin, stdout }),
             pending: Vec::new(),
             errors,
-            alive: true,
             last_used: std::time::SystemTime::now(),
             patience: STALE_AFTER,
         };
         // A login that never finishes (a prompt nobody sees, a shell profile that hangs) is given up.
         let (done, watched) = std::sync::mpsc::channel::<()>();
-        let pid = session.child.id();
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gave_up = timed_out.clone();
         std::thread::spawn(move || {
@@ -765,8 +828,7 @@ impl Session {
         match ready {
             Ok(()) => Ok(session),
             Err(_) => {
-                session.alive = false;
-                let status = session.child.wait().ok().and_then(|s| s.code());
+                let status = session.ssh.take().and_then(|mut ssh| ssh.child.wait().ok()).and_then(|s| s.code());
                 // Its last words come a moment after the pipe closes.
                 std::thread::sleep(Duration::from_millis(50));
                 let said = String::from_utf8_lossy(&session.errors.lock().unwrap()).trim().to_string();
@@ -792,18 +854,20 @@ impl Session {
     /// Worth using for the next command: ssh is still running, and the connection was used lately.
     fn is_fresh(&mut self) -> bool {
         let recent = self.last_used.elapsed().is_ok_and(|idle| idle < self.patience);
-        self.alive && recent && matches!(self.child.try_wait(), Ok(None))
+        recent && self.ssh.as_mut().is_some_and(|ssh| matches!(ssh.child.try_wait(), Ok(None)))
     }
 
     fn send(&mut self, text: &str) -> std::io::Result<()> {
-        self.stdin.write_all(text.as_bytes())?;
-        self.stdin.flush()
+        let Some(ssh) = &mut self.ssh else { return Err(std::io::ErrorKind::BrokenPipe.into()) };
+        ssh.stdin.write_all(text.as_bytes())?;
+        ssh.stdin.flush()
     }
 
     fn fill(&mut self) -> std::io::Result<()> {
+        let Some(ssh) = &mut self.ssh else { return Err(std::io::ErrorKind::UnexpectedEof.into()) };
         let mut buf = [0u8; 65536];
         loop {
-            match self.stdout.read(&mut buf) {
+            match ssh.stdout.read(&mut buf) {
                 Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
                     self.pending.extend_from_slice(&buf[..n]);
@@ -865,13 +929,24 @@ impl Session {
         }
     }
 
+    /// Ends the connection: the shell there is told to end and takes its folder away, and ssh ends with it. ssh is
+    /// killed only if that takes longer than `CLOSING`, as on a network that is gone: at once, it could end the shell
+    /// before the folder is gone.
     fn close(&mut self) {
-        if !self.alive {
-            return;
-        }
-        self.alive = false;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let Some(Ssh { mut child, mut stdin, stdout }) = self.ssh.take() else { return };
+        std::thread::spawn(move || {
+            // Told, as the end of its input may not reach it: a program started at the same moment can hold the pipe too.
+            let _ = stdin.write_all(format!("{PAD}exit\n").as_bytes());
+            drop(stdin);
+            let start = Instant::now();
+            while matches!(child.try_wait(), Ok(None)) && start.elapsed() < CLOSING {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            // Kept until now, for whatever ssh still had to say.
+            drop(stdout);
+        });
     }
 }
 
@@ -964,7 +1039,7 @@ impl Connection {
 
     fn release(&self, session: Session) {
         let mut state = self.state.lock().unwrap();
-        if session.alive {
+        if session.ssh.is_some() {
             if session.patience == CLOSE_AFTER {
                 let target = self.target.clone();
                 std::thread::spawn(move || {
@@ -1183,6 +1258,23 @@ fn repositories_said(at: &Location, said: &str) -> Vec<PathBuf> {
     found.into_iter().map(|folder| at.sibling(&format!("{}/{folder}", at.path.trim_end_matches('/')))).collect()
 }
 
+/// The folder of the work tree at `at` as git there names it, and what `git worktree list --porcelain` says of its
+/// repository (#166). A work tree whose folder is gone is marked `prunable` here: git before 2.31 does not say so, and
+/// the disk cannot be looked at from this computer. None when it could not be asked.
+pub fn worktrees(at: &Location) -> Option<(String, String)> {
+    const LIST: &str = r#"git rev-parse --show-toplevel || exit 1
+git worktree list --porcelain | while IFS= read -r l; do
+  printf '%s\n' "$l"
+  case $l in "worktree "*) [ -e "${l#worktree }/.git" ] || echo prunable;; esac
+done
+exit 0"#;
+    let script = format!("cd -- {} || exit 1\n{LIST}", quote(&at.path));
+    let reply = run(&at.target, &script, None).ok().filter(|r| r.status == 0)?;
+    let text = reply.output_text();
+    let (root, list) = text.split_once('\n')?;
+    is_absolute_there(root).then(|| (root.to_string(), list.to_string()))
+}
+
 /// `git <args>` in `directory` there, with `env` added to git's own. Blocks.
 pub fn git(target: &Target, directory: &str, args: &[String], env: &[(String, String)], input: Option<&[u8]>) -> Result<Reply, Error> {
     let mut line = format!("cd -- {} && ", quote(directory));
@@ -1214,20 +1306,6 @@ pub fn retry(target: &Target) {
     connection(target).state.lock().unwrap().failure = None;
 }
 
-/// Drops every idle connection, so the next command starts afresh (after the computer slept, say).
-pub fn drop_all() {
-    let all: Vec<Arc<Connection>> = registry().lock().unwrap().values().cloned().collect();
-    for connection in all {
-        let idle = {
-            let mut state = connection.state.lock().unwrap();
-            let idle = std::mem::take(&mut state.idle);
-            state.count -= idle.len();
-            idle
-        };
-        drop(idle);
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1248,16 +1326,27 @@ pub(crate) mod tests {
             if !target.host.contains("stand-in") {
                 return None;
             }
-            let script = if target.host.starts_with("refused") && REFUSE.load(Ordering::SeqCst) {
-                "echo 'me@host: Permission denied (publickey).' >&2; exit 255".to_string()
+            Some(if target.host.starts_with("refused") && REFUSE.load(Ordering::SeqCst) {
+                stand_in_shell("echo 'me@host: Permission denied (publickey).' >&2; exit 255; ")
             } else if target.host.starts_with("old-git-bash") {
                 // A Git Bash by its `$OSTYPE`, with a `uname` of the test's own.
-                format!("export OSTYPE=msys PATH=\"{}:$PATH\"; exec /bin/sh", old_uname().display())
+                stand_in_shell(&format!("export OSTYPE=msys PATH=\"{}:$PATH\"; ", old_uname().display()))
             } else {
-                "exec /bin/sh".to_string()
-            };
-            Some((PathBuf::from("/bin/sh"), vec!["-c".to_string(), script]))
+                stand_in_shell("")
+            })
         })));
+    }
+
+    /// Drops the idle connections to one computer, so that the next command starts afresh. Not everyone's: tests run
+    /// side by side.
+    #[cfg(unix)]
+    fn drop_idle(target: &Target) {
+        let connection = connection(target);
+        let mut state = connection.state.lock().unwrap();
+        let idle = std::mem::take(&mut state.idle);
+        state.count -= idle.len();
+        drop(state);
+        drop(idle);
     }
 
     /// The folder of a `uname` that answers as the one of Git for Windows 2.47 does.
@@ -1316,6 +1405,16 @@ pub(crate) mod tests {
             assert_eq!(Target::parse(bad), None, "{bad}");
         }
         assert_eq!(t(Some("me"), "server", Some(2222)).arguments(), ["-p", "2222", "me@server"]);
+    }
+
+    #[test]
+    fn ssh_prefix_checks_respect_utf8_boundaries() {
+        assert_eq!(location(Path::new(r"F:\项目\示例\demo+1")), None);
+        assert_eq!(location(Path::new("/目录/项目")), None);
+        assert_eq!(Target::parse("host-中文"), None);
+        assert_eq!(Typed::parse("host:项目").unwrap().path, "项目");
+        assert_eq!(location(Path::new("SSH://host/项目")).unwrap().path, "/项目");
+        assert_eq!(Typed::parse("SsH://host/项目").unwrap().path, "/项目");
     }
 
     #[test]
@@ -1458,6 +1557,68 @@ pub(crate) mod tests {
         assert_eq!(windows_shell("C:\\Program Files\\Git\\bin\\bash.exe"), "\"C:\\Program Files\\Git\\bin\\bash.exe\" -s");
     }
 
+    /// What `conhost.exe` makes of a command it starts in a terminal: the words a C program would get, each put in
+    /// quotes again only when it has a space in it.
+    fn through_conhost(line: &str) -> String {
+        let mut words: Vec<String> = Vec::new();
+        let (mut word, mut quoted, mut begun) = (String::new(), false, false);
+        for c in line.chars() {
+            match c {
+                '"' => (quoted, begun) = (!quoted, true),
+                ' ' if !quoted => {
+                    if begun {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    begun = false;
+                }
+                c => {
+                    word.push(c);
+                    begun = true;
+                }
+            }
+        }
+        if begun {
+            words.push(word);
+        }
+        words.iter().map(|w| if w.contains(' ') || w.is_empty() { format!("\"{w}\"") } else { w.clone() }).collect::<Vec<_>>().join(" ")
+    }
+
+    /// A terminal on a computer that runs Windows gets a line `cmd.exe` takes (#168), which starts its Git Bash in the
+    /// folder and comes through `conhost.exe` as it was written.
+    #[test]
+    fn a_terminal_on_a_windows_computer_starts_its_git_bash() {
+        let at = |host: &str, path: &str| Location { target: Target::parse(host).unwrap(), path: path.to_string() };
+        // Not connected yet: the drive tells, and Git is where it usually is.
+        assert_eq!(
+            terminal_command(&at("me@terminal-new", "D:/code/app")),
+            "set CHERE_INVOKING=1& cd /d D:\\code\\app & if exist \"C:\\Program Files\\Git\\bin\\bash.exe\" \
+             ( \"C:\\Program Files\\Git\\bin\\bash.exe\" --login -i ) else cmd"
+        );
+        // Where the connection found it; a folder with a space is quoted, one without has its odd characters marked.
+        let known = Target::parse("me@terminal-known").unwrap();
+        remember_shell(&known, Shell::Windows("E:\\Git\\bin\\bash.exe".into()));
+        assert_eq!(
+            terminal_command(&at("me@terminal-known", "D:/R&D (new)/app")),
+            "set CHERE_INVOKING=1& cd /d \"D:\\R&D (new)\\app\" & if exist E:\\Git\\bin\\bash.exe ( E:\\Git\\bin\\bash.exe --login -i ) else cmd"
+        );
+        assert!(terminal_command(&at("me@terminal-known", "D:/R&D(1)^x")).contains("cd /d D:\\R^&D^(1^)^^x & "));
+        for path in ["D:/", "D:/code/app", "D:/R&D (new) ^x!", "D:/R&D(1)^x", "D:/50% off", "D:/登录 页/app"] {
+            for host in ["me@terminal-new", "me@terminal-known"] {
+                let line = terminal_command(&at(host, path));
+                assert_eq!(through_conhost(&line), line);
+            }
+        }
+        // One with quotes around less than a word does not.
+        let taken_apart = "cd /d \"D:\\code\" & if exist \"%ProgramFiles%\\Git\\bin\\bash.exe\" (\"%ProgramFiles%\\Git\\bin\\bash.exe\")";
+        assert_ne!(through_conhost(taken_apart), taken_apart);
+
+        // A Windows computer whose sshd starts a bash by itself takes the line of a Unix one, as it did.
+        let unix = "cd -- 'D:/code/app' 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l";
+        remember_shell(&Target::parse("me@terminal-bash").unwrap(), Shell::Posix);
+        assert_eq!(terminal_command(&at("me@terminal-bash", "D:/code/app")), unix);
+        assert_eq!(terminal_command(&at("me@terminal-new", "/srv/app")), "cd -- '/srv/app' 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l");
+    }
+
     /// The subshell keeps a command's `exit` from ending the shell the whole conversation goes through.
     #[test]
     fn a_request_leaves_its_command_in_a_subshell() {
@@ -1543,16 +1704,44 @@ pub(crate) mod tests {
         let mut got: Vec<String> = handles.into_iter().map(|h| h.join().unwrap().trim().to_string()).collect();
         got.sort();
         assert_eq!(got, (0..9).map(|i| i.to_string()).collect::<Vec<_>>());
-        // The shell there ends, as when the network goes away: the next command connects again.
+        // The shell there ends, as when the network goes away: the next command connects again. Killed, it cannot take
+        // its folder with it.
+        let folder = || PathBuf::from(run(&target, "printf %s \"$__dc_d\"", None).unwrap().output_text());
+        let killed = folder();
         let _ = run(&target, "kill -9 $$", None);
+        std::fs::remove_dir_all(killed).unwrap();
         assert_eq!(run(&target, "echo again", None).unwrap().output_text(), "again\n");
         // A connection that ended while nothing ran on it is not used: no command fails for it.
+        let killed = folder();
         let pid = run(&target, "echo $$", None).unwrap().output_text().trim().to_string();
         std::process::Command::new("kill").args(["-9", &pid]).status().unwrap();
+        std::fs::remove_dir_all(killed).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(run(&target, "echo fresh", None).unwrap().output_text(), "fresh\n");
-        drop_all();
+        drop_idle(&target);
         assert_eq!(run(&target, "echo fine", None).unwrap().output_text(), "fine\n");
+    }
+
+    /// The folder a connection has there for the outputs goes with it, also when the connection waited for a while.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_connection_leaves_nothing_there() {
+        stand_in();
+        let target = Target::parse("test@stand-in-closing").unwrap();
+        let folders: Vec<PathBuf> = (0..5)
+            .map(|_| {
+                let folder = PathBuf::from(run(&target, "printf %s \"$__dc_d\"", None).unwrap().output_text());
+                assert!(folder.is_dir(), "{folder:?}");
+                std::thread::sleep(Duration::from_millis(100));
+                drop_idle(&target);
+                folder
+            })
+            .collect();
+        let start = Instant::now();
+        while folders.iter().any(|f| f.exists()) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(folders.iter().filter(|f| f.exists()).count(), 0, "of {}", folders.len());
     }
 
     /// A repository "on another computer" (a folder here, reached through the stand-in): what DiffCode does with one.
@@ -1634,6 +1823,69 @@ pub(crate) mod tests {
         std::fs::write(local.join(".git/MERGE_MSG"), "Merge branch 'x'\n# Conflicts:\n").unwrap();
         assert_eq!(crate::remote::operation(&git_directory), Some(crate::remote::RepoOperation::Merge));
         assert_eq!(crate::remote::prepared_message(&git_directory).as_deref(), Some("Merge branch 'x'"));
+    }
+
+    /// The linked work trees of a repository there (#166): the look at its status says which there are, and git lists
+    /// them as it does here, one whose folder is gone marked by us as well as by git.
+    #[cfg(unix)]
+    #[test]
+    fn linked_work_trees_there_are_noticed_and_listed() {
+        use crate::git::{worktrees, Worktree};
+        stand_in();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let shop = base.join("shop");
+        std::fs::create_dir(&shop).unwrap();
+        let git = |args: &[&str]| crate::git::cmd(&shop, args.iter().copied()).run().map(|_| ()).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=Test Author", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "Start"]);
+        let there = |path: &Path| Location { target: Target::parse("test@stand-in-worktrees").unwrap(), path: path.to_string_lossy().into_owned() }.to_path();
+        let git_directory = crate::remote::git_directory(&there(&shop)).unwrap();
+        // What the look says: the `.git` files of those whose folders are there, in the order of their names.
+        let noticed = || {
+            let found = crate::remote::state(&git_directory).1.unwrap();
+            let mut found: Vec<String> = found.lines().map(str::to_string).collect();
+            found.sort();
+            found
+        };
+        assert!(noticed().is_empty());
+        assert_eq!(crate::remote::state(&shop.join(".git")), (None, None), "a folder here is watched instead");
+        assert_eq!(worktrees(&there(&shop)), [Worktree { path: there(&shop), branch: Some("refs/heads/main".into()), ..Default::default() }]);
+
+        let (fix, odd) = (base.join(".worktrees/fix/shop"), base.join("it's (new)/x y"));
+        git(&["worktree", "add", "-q", "-b", "fix", &fix.to_string_lossy()]);
+        git(&["worktree", "add", "-q", "--detach", &odd.to_string_lossy()]);
+        let dot_git = |folder: &Path| folder.join(".git").to_string_lossy().into_owned();
+        assert_eq!(noticed(), [dot_git(&fix), dot_git(&odd)]);
+        // The same list as here, by the addresses there; from a linked one too.
+        let here: Vec<Worktree> = worktrees(&shop).into_iter().map(|w| Worktree { path: there(&w.path), ..w }).collect();
+        assert_eq!(here.iter().map(|w| w.path.clone()).collect::<Vec<_>>(), [there(&shop), there(&fix), there(&odd)]);
+        assert_eq!(worktrees(&there(&shop)), here);
+        assert_eq!(worktrees(&there(&fix)), here);
+        // Asked by a link to its folder, it is still the first; the others by what git says.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&shop, &link).unwrap();
+        assert_eq!(worktrees(&there(&link)).iter().map(|w| w.path.clone()).collect::<Vec<_>>(), [there(&link), there(&fix), there(&odd)]);
+
+        // Newer gits can keep a path from there instead (`worktree.useRelativePaths`).
+        let kept = |folder: &Path| {
+            let said = std::fs::read_to_string(folder.join(".git")).unwrap();
+            PathBuf::from(said.trim().strip_prefix("gitdir: ").unwrap()).join("gitdir")
+        };
+        let relative = "../../../../.worktrees/fix/shop/.git";
+        std::fs::write(kept(&fix), format!("{relative}\n")).unwrap();
+        assert_eq!(noticed(), [relative.to_string(), dot_git(&odd)]);
+        std::fs::write(kept(&fix), format!("{}\n", dot_git(&fix))).unwrap();
+
+        // Its folder deleted, without a word to git.
+        std::fs::remove_dir_all(&fix).unwrap();
+        assert_eq!(noticed(), [dot_git(&odd)]);
+        let gone: Vec<(PathBuf, bool)> = worktrees(&there(&shop)).into_iter().map(|w| (w.path, w.is_prunable)).collect();
+        assert_eq!(gone, [(there(&shop), false), (there(&fix), true), (there(&odd), false)]);
+        // Nowhere to ask: nothing is known, which is not the same as none.
+        assert_eq!(crate::remote::state(&there(&base.join("gone/.git"))), (None, None));
+        assert!(worktrees(&there(&base.join("gone"))).is_empty());
+        assert!(worktrees(&there(&base)).is_empty(), "no repository");
     }
 
     /// A failure there reads as git's own, as for a repository here.
@@ -1743,6 +1995,17 @@ pub(crate) mod tests {
         assert!(error.detail.contains("Permission denied"));
         REFUSE.store(false, Ordering::SeqCst);
         assert_eq!(run(&target, "true", None).unwrap_err().kind, Kind::Authentication);
+        // A file changed there does not show as a new one because its commit cannot be asked for (#172).
+        let doc = crate::diff::load(&crate::diff::DiffRequest {
+            root: Location { target: target.clone(), path: "/work/lantern".to_string() }.to_path(),
+            path: "notes.txt".to_string(),
+            old_path: None,
+            kind: Some(crate::git::ChangeKind::Modified),
+            source: crate::diff::Source::Worktree { base: "HEAD".to_string() },
+            ignore_whitespace: false,
+            index_version: None,
+        });
+        assert!(doc.is_unread && matches!(&doc.content, crate::diff::Content::Message { detail, .. } if detail.contains("Permission denied")));
         retry(&target);
         assert_eq!(run(&target, "echo ok", None).unwrap().output_text(), "ok\n");
     }

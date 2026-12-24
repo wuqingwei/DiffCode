@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Middle column: a project's local changes or its commit log.
+/// Middle column: a project's local changes, its commit log, or with the setting on, its files (#167).
 struct ProjectPanel: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
@@ -10,6 +10,8 @@ struct ProjectPanel: View {
             tabs
             Rectangle().fill(Color.difHairline).frame(height: 1)
             switch project.tab {
+            case _ where store.showsFilesTab(project):
+                FileTreePanel(project: project).id(project.id)
             case .changes:
                 if project.comparison != nil { ComparisonList(project: project) } else { ChangesList(project: project) }
             case .log: LogPanel(project: project)
@@ -31,7 +33,7 @@ struct ProjectPanel: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // The leftmost header in the title bar is under the window's traffic lights.
-        .padding(.leading, store.isUnderTrafficLights(.list) ? 78 : 8)
+        .padding(.leading, store.isUnderTrafficLights(.list) ? store.trafficLightsRoom : 8)
         .padding(.trailing, 8)
         .frame(height: store.titlebarHeight)
         .clipped()
@@ -41,22 +43,30 @@ struct ProjectPanel: View {
     private enum RowButtons { case all, refresh, none }
 
     private func tabRow(buttons: RowButtons) -> some View {
-        HStack(spacing: 4) {
+        // Three tabs stand closer, so that the buttons still fit beside them in a list of the usual width.
+        let three = store.settings.treeInList
+        let files = store.showsFilesTab(project)
+        return HStack(spacing: three ? 2 : 4) {
             TabButton(title: L("Changes", "变更"), count: project.comparison != nil ? project.compareChanges.count : project.changedFiles.count,
-                      shortcut: store.shortcutLabel("view.changes"), isSelected: project.tab == .changes) {
+                      shortcut: store.shortcutLabel("view.changes"), isSelected: project.tab == .changes && !files, tight: three) {
                 store.setTab(.changes)
             }
-            TabButton(title: L("Log", "历史"), count: nil, shortcut: store.shortcutLabel("view.log"), isSelected: project.tab == .log) {
+            TabButton(title: L("Log", "历史"), count: nil, shortcut: store.shortcutLabel("view.log"), isSelected: project.tab == .log && !files, tight: three) {
                 store.setTab(.log)
             }
-            Spacer(minLength: 0)
-            if buttons == .all, project.tab == .changes, project.comparison == nil {
-                let targets = store.selectedChanges(in: project).filter(AppStore.canRollback)
-                IconButton(symbol: "arrow.uturn.backward", help: store.tip(L("Rollback…", "回滚…"), "git.rollback"), size: 11.5) {
-                    store.rollback(targets, in: project)
+            if three {
+                TabButton(title: L("Files", "文件"), count: nil, shortcut: store.shortcutLabel("view.files"), isSelected: files, tight: true) {
+                    store.focusTree()
                 }
-                .disabled(targets.isEmpty)
-                .opacity(targets.isEmpty ? 0.35 : 1)
+            }
+            Spacer(minLength: 0)
+            if buttons == .all, project.tab == .changes, !files, project.comparison == nil {
+                let canRollback = store.canRollbackSelection(in: project)
+                IconButton(symbol: "arrow.uturn.backward", help: store.tip(L("Rollback…", "回滚…"), "git.rollback"), size: 11.5) {
+                    store.rollback(store.selectedChanges(in: project).filter(AppStore.canRollback), in: project)
+                }
+                .disabled(!canRollback)
+                .opacity(canRollback ? 1 : 0.35)
             }
             if buttons != .none {
                 // The spinner takes the button's place, so nothing shifts while a refresh runs.
@@ -68,10 +78,10 @@ struct ProjectPanel: View {
                     }
                 }
             }
-            if buttons == .all, project.tab == .changes {
+            if buttons == .all, project.tab == .changes, !files {
                 IconButton(symbol: "tray.full", help: L("Stashes…", "Stash 列表…"), size: 11.5) { store.showStashes() }
             }
-            if buttons == .all {
+            if buttons == .all, !files {
                 IconButton(symbol: store.settings.flatList ? "list.bullet" : "list.bullet.indent",
                            help: L("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), size: 12) {
                     store.settings.flatList.toggle()
@@ -91,6 +101,8 @@ struct TabButton: View {
     var count: Int?
     var shortcut: String
     var isSelected: Bool
+    /// Less room beside its title.
+    var tight = false
     var action: () -> Void
     @State private var hovering = false
 
@@ -107,7 +119,7 @@ struct TabButton: View {
             .foregroundStyle(isSelected ? Color.difText : Color.difText2)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 9)
+            .padding(.horizontal, tight ? 7 : 9)
             .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -126,11 +138,17 @@ struct TabButton: View {
 struct ChangesList: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
+    @State private var kept = Kept<ListingKey, ChangeListing>()
 
     var body: some View {
-        let rows = ChangeTree.rows(changes: project.changes, flat: store.settings.flatList, collapsed: project.collapsed,
-                                   filter: project.filter, splitUnversioned: true)
-        let ticks = inclusion(for: rows)
+        let key = ListingKey(parts: [project.changesPart], flat: store.settings.flatList, filter: project.filter)
+        let listing = kept.value(for: key) {
+            ChangeListing(rows: ChangeTree.rows(changes: project.changes, flat: key.flat, collapsed: project.collapsed, filter: key.filter, splitUnversioned: true),
+                          files: [FilesByPlace(changes: project.changes, filter: key.filter, split: true)])
+        }
+        let rows = listing.rows
+        // Read here, so that a tick changing draws the rows again: each works its own out when it comes on screen.
+        let _ = (project.commitOverrides, project.excludedLines)
         let across = store.settings.layout.listAcross
         GeometryReader { proxy in
         VStack(spacing: 0) {
@@ -165,6 +183,7 @@ struct ChangesList: View {
                              }),
                              multiSelection: $project.selectedChangeIDs,
                              focusToken: store.listFocusToken,
+                             holdsPlace: project.id,
                              onKey: { event, row in handleKey(event, row, rows) },
                              onDoubleClick: { row in
                                  // A file's row: its tab is kept open (#120), and the diff takes the keyboard.
@@ -172,7 +191,7 @@ struct ChangesList: View {
                              },
                              menu: { row in rowMenu(row) },
                              dragURLs: { row in project.existingURLs(store.editTargets(for: row, in: project)) }) { row, _, _ in
-                    ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: ticks[row.id],
+                    ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: inclusion(row, listing),
                                   staging: project.isStaging, onToggleInclusion: { toggleInclusion(row) }) { toggle(row) }
                 }
             }
@@ -191,19 +210,10 @@ struct ChangesList: View {
         if project.collapsed.contains(row.id) { project.collapsed.remove(row.id) } else { project.collapsed.insert(row.id) }
     }
 
-    /// Each row's tick: a file's own, or for a folder or group whether all, some or none of the files under it go in.
-    private func inclusion(for rows: [ChangeRow]) -> [String: Inclusion] {
-        let visible = store.visibleChanges(in: project)
-        var result: [String: Inclusion] = [:]
-        for row in rows {
-            if let file = row.file {
-                result[row.id] = project.inclusion(file)
-            } else {
-                let ticks = ChangeTree.files(for: [row.id], in: visible).map(project.inclusion)
-                result[row.id] = ticks.allSatisfy { $0 == .off } ? .off : (ticks.allSatisfy { $0 == .on } ? .on : .mixed)
-            }
-        }
-        return result
+    /// A row's tick: a file's own, or for a folder or group whether all, some or none of the files under it go in.
+    private func inclusion(_ row: ChangeRow, _ listing: ChangeListing) -> Inclusion {
+        if let file = row.file { return project.inclusion(file) }
+        return listing.files[0].inclusion(of: row.id, file: project.inclusion)
     }
 
     private func toggleInclusion(_ row: ChangeRow) {
@@ -272,6 +282,26 @@ struct ChangesList: View {
         if !rollback.isEmpty || !delete.isEmpty { menu.addItem(.separator()) }
     }
 
+    /// "Create Patch…" and "Copy as Patch" (#141) for whatever the menu applies to.
+    private func addPatchItems(_ row: ChangeRow, to menu: NSMenu) {
+        let source = AppStore.PatchSource.changes(store.editTargets(for: row, in: project))
+        guard source.count > 0 else { return }
+        store.addPatchItems(to: menu, source, in: project)
+        menu.addItem(.separator())
+    }
+
+    /// Taking one side of a conflict whole. Where a side has no such file, its item says what comes of it.
+    private func addSideItems(_ file: FileChange, to menu: NSMenu) {
+        for (side, title) in [(ConflictSide.ours, L("Keep HEAD’s Version", "保留 HEAD 的版本")),
+                              (ConflictSide.theirs, L("Take Incoming Version", "采用传入的版本"))] {
+            let deletes = file.conflict.map { !$0.has(side) } ?? false
+            menu.addItem(ClosureMenuItem(deletes ? title + L(" (Deletes the File)", "（会删除文件）") : title) {
+                store.takeSide(side, path: file.path, in: project)
+            })
+        }
+        menu.addItem(.separator())
+    }
+
     /// Built on the right-click (see `KeyboardList.menu`), rather than a SwiftUI menu kept on every row.
     private func rowMenu(_ row: ChangeRow) -> NSMenu {
         let menu = NSMenu()
@@ -282,9 +312,7 @@ struct ChangesList: View {
             })
             menu.addItem(ClosureMenuItem(L("Mark as Resolved", "标记为已解决")) { store.markResolved(file.path, in: project) })
             menu.addItem(.separator())
-            menu.addItem(ClosureMenuItem(L("Keep HEAD’s Version", "保留 HEAD 的版本")) { store.takeSide(.ours, path: file.path, in: project) })
-            menu.addItem(ClosureMenuItem(L("Take Incoming Version", "采用传入的版本")) { store.takeSide(.theirs, path: file.path, in: project) })
-            menu.addItem(.separator())
+            addSideItems(file, to: menu)
             store.addOpenInEditorItem(to: menu, root: project.url, path: file.path)
             if !project.isRemote {
                 menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
@@ -303,8 +331,11 @@ struct ChangesList: View {
                 menu.addItem(ClosureMenuItem(L("Show History", "查看历史")) { store.showHistory(path: file.path, in: project) })
             }
             menu.addItem(.separator())
+            // Added since it was in conflict, which git takes for resolved: until the merge is done, that can be changed.
+            if file.conflict != nil { addSideItems(file, to: menu) }
             addEditItems(row, to: menu)
             addIgnoreItems(row, to: menu)
+            addPatchItems(row, to: menu)
             store.addOpenInEditorItem(to: menu, root: project.url, path: file.path)
             if !project.isRemote {
                 menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
@@ -315,6 +346,7 @@ struct ChangesList: View {
         } else {
             addEditItems(row, to: menu)
             addIgnoreItems(row, to: menu)
+            addPatchItems(row, to: menu)
             menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) })
             menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { project.collapsed.removeAll() })
         }
@@ -323,7 +355,8 @@ struct ChangesList: View {
 }
 
 /// How far the branch is from its upstream, at the top of the Changes list (#35) and of the Log (#61): commits to push,
-/// commits to pull (as of the last fetch), and the buttons for each. Shown only while there is something to do.
+/// commits to pull (as of the last fetch), and the buttons for each. Shown only while there is something to do. Pull is
+/// there whenever the bar is: whether there is something to pull, only a fetch can tell (#171).
 private struct SyncBar: View {
     let project: Project
     @Environment(AppStore.self) private var store
@@ -354,13 +387,12 @@ private struct SyncBar: View {
             .layoutPriority(1)
             .help(L("Compared with \(project.status.upstream ?? "") as of the last fetch", "与 \(project.status.upstream ?? "") 比较，以上次获取为准"))
             Spacer(minLength: 4)
-            if behind > 0 {
-                BannerButton(title: L("Pull", "拉取"), prominent: ahead == 0) { store.pull(in: project) }
-                    .fixedSize()
-                    .disabled(project.activity != nil)
-            }
+            BannerButton(title: L("Pull", "拉取"), prominent: ahead == 0) { store.pull(in: project) }
+                .fixedSize()
+                .disabled(project.activity != nil)
+                .help(behind == 0 ? L("Fetches, and pulls what is new", "先获取，有新提交就拉取") : "")
             if ahead > 0 {
-                BannerButton(title: L("Push", "推送"), prominent: true) { store.push(in: project) }
+                BannerButton(title: L("Push", "推送"), prominent: true) { store.pushFromPanel(in: project) }
                     .fixedSize()
                     .disabled(project.activity != nil)
             }
@@ -485,10 +517,14 @@ struct FilterChip: View {
 struct ComparisonList: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
+    @State private var kept = Kept<ListingKey, ChangeListing>()
 
     var body: some View {
-        let rows = ChangeTree.rows(changes: project.compareChanges, flat: store.settings.flatList, collapsed: project.compareCollapsed,
-                                   filter: project.filter, splitUnversioned: true)
+        let key = ListingKey(parts: [project.comparePart], flat: store.settings.flatList, filter: project.filter)
+        let rows = kept.value(for: key) {
+            ChangeListing(rows: ChangeTree.rows(changes: project.compareChanges, flat: key.flat, collapsed: project.compareCollapsed,
+                                                filter: key.filter, splitUnversioned: true))
+        }.rows
         VStack(spacing: 0) {
             if let comparison = project.comparison {
                 if let stash = comparison.stash {
@@ -715,6 +751,11 @@ private struct ComparisonCommitsBar: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
+                if let push = range.push {
+                    BannerButton(title: L("Push", "推送"), prominent: true) { store.push(push.local, to: push.target, in: project) }
+                        .fixedSize()
+                        .disabled(project.activity != nil)
+                }
                 Button { store.endComparisonCommits(in: project) } label: {
                     Image(systemName: "xmark").font(.ui(size: 8, weight: .bold)).padding(3).contentShape(Rectangle())
                 }
@@ -828,6 +869,8 @@ struct ChangeRowView: View {
     /// The staging-area mode (#35): the tick stages and unstages.
     var staging = false
     var onToggleInclusion: () -> Void = {}
+    /// Two folders compared (#146): a file only one of them has was not deleted or added, and its group says where it is.
+    var isBetweenFolders = false
     var onToggle: () -> Void
 
     var body: some View {
@@ -867,7 +910,7 @@ struct ChangeRowView: View {
                 Text(change.name)
                     .font(.ui(size: 12.5))
                     .foregroundStyle(Color.status(change.kind))
-                    .strikethrough(change.kind == .deleted, color: Color.status(.deleted).opacity(0.7))
+                    .strikethrough(change.kind == .deleted && !isBetweenFolders, color: Color.status(.deleted).opacity(0.7))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(1)
@@ -880,10 +923,12 @@ struct ChangeRowView: View {
                 }
                 Spacer(minLength: 4)
                 StatBadge(additions: change.additions, deletions: change.deletions, size: 10.5)
-                Text(change.kind.letter)
-                    .font(.ui(size: 10.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(Color.status(change.kind))
-                    .frame(width: UI.s(14))
+                if !isBetweenFolders {
+                    Text(change.kind.letter)
+                        .font(.ui(size: 10.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.status(change.kind))
+                        .frame(width: UI.s(14))
+                }
             }
         }
         .padding(.trailing, 14)
@@ -1494,6 +1539,7 @@ private struct CommitDetail: View {
     @State private var shownMessage: CGFloat = 0
     @State private var wholeMessage: CGFloat = 0
     @State private var dragStart: CGFloat?
+    @State private var kept = Kept<ListingKey, ChangeListing>()
 
     /// The height of the row of tabs over the details: all of them, the message or the files (D#102).
     static var tabsHeight: CGFloat { UI.s(28) }
@@ -1502,8 +1548,11 @@ private struct CommitDetail: View {
     private var panel: CGFloat { max(0, height - Self.tabsHeight) }
 
     var body: some View {
-        let rows = ChangeTree.rows(changes: project.commitFiles, flat: store.settings.flatList,
-                                   collapsed: project.commitCollapsed, filter: "", splitUnversioned: false)
+        let key = ListingKey(parts: [project.commitPart], flat: store.settings.flatList)
+        let rows = kept.value(for: key) {
+            ChangeListing(rows: ChangeTree.rows(changes: project.commitFiles, flat: key.flat, collapsed: project.commitCollapsed,
+                                                filter: "", splitUnversioned: false))
+        }.rows
         let shows = store.settings.logDetails
         VStack(spacing: 0) {
             DetailTabs(selection: shows) { picked in

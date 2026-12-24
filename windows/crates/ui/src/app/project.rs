@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::listing::Versioned;
 use super::change_tree::{self, ChangeRow};
 use super::file_tree::{self, FileTreeIndex, TreeRow};
 use super::jobs::Jobs;
+use super::polling::Polled;
 use super::AppCallback;
 use crate::canvas::Inclusion;
 use crate::core::commit::{ChangeLine, CommitResult};
@@ -57,6 +59,24 @@ impl Drop for StatusTurn {
 pub enum ProjectTab {
     Changes,
     Log,
+}
+
+/// What changes when a linked work tree is added to a repository or goes from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreesStamp {
+    /// When the folder git keeps them in last changed; None without one.
+    Folder(Option<std::time::SystemTime>),
+    /// On another computer (#166), those the look at its status found.
+    Listed(String),
+}
+
+impl WorktreesStamp {
+    pub fn is_none(&self) -> bool {
+        match self {
+            WorktreesStamp::Folder(changed) => changed.is_none(),
+            WorktreesStamp::Listed(found) => found.is_empty(),
+        }
+    }
 }
 
 /// The Log narrowed to one file's commits, or to the commits that changed some of its lines.
@@ -117,6 +137,9 @@ pub struct LogRange {
     pub newer_side: bool,
     /// Said over the list in place of "Commits only on …": what a push sends (#96).
     pub heading: Option<String>,
+    /// The push those commits belong to, when it is not the plain one (#143): the local branch and where it goes. The
+    /// heading has a button for it.
+    pub push: Option<(String, crate::core::remote::RemoteBranch)>,
 }
 
 impl LogRange {
@@ -174,6 +197,8 @@ pub const ICON_PIXELS: u32 = 96;
 pub struct Project {
     pub id: ProjectId,
     pub url: PathBuf,
+    /// The other computer it is on (#13), out of its address.
+    computer: Option<crate::core::ssh::Target>,
     /// What the project goes by wherever it shows: the name the user gave it in DiffCode (#127), else its folder's.
     /// Set with `set_display_name`.
     pub name: String,
@@ -187,8 +212,8 @@ pub struct Project {
     pub is_derived: bool,
     /// Folded away in the sidebar (only a derived work tree is): no watching and no status until it is in sight.
     pub is_dormant: bool,
-    /// When the folder git keeps its work trees in last changed, as of the last look at them (None: never looked).
-    pub worktrees_stamp: Option<Option<std::time::SystemTime>>,
+    /// What git kept of its work trees, as of the last look at them (None: never looked).
+    pub worktrees_stamp: Option<WorktreesStamp>,
     /// The project's own icon (its app's, its site's…), shown in the list in place of the monogram, with its size.
     pub icon: Option<(crate::paint::ImageSource, crate::geom::Size)>,
     /// Pictures found for the icon, best first, still to be tried by the interface (which knows what it can draw).
@@ -198,12 +223,15 @@ pub struct Project {
     pub jobs: Jobs<Project>,
     pub events: Vec<ProjectEvent>,
 
-    pub status: RepoStatus,
+    pub status: Versioned<RepoStatus>,
     pub has_loaded: bool,
     pub is_refreshing: bool,
     pub error_message: Option<String>,
 
+    /// The tab of the list on top, unless that is the file tree (`shows_files`). Changed through `show_tab`.
     pub tab: ProjectTab,
+    /// With the file tree as a tab of the list (#167), it is the one on top, over `tab`.
+    pub shows_files: bool,
 
     // Local changes.
     pub selected_change_id: Option<String>,
@@ -217,6 +245,13 @@ pub struct Project {
     pub commit_overrides: HashMap<String, bool>,
     /// The staging-area mode (#35): the list is the index's two halves, a tick stages, and Commit takes the index.
     pub uses_staging_area: bool,
+    /// Whether each refresh also finds `last_change`: only while the list is ordered by it (#142).
+    pub tracks_last_change: bool,
+    /// When the project last changed, in seconds since 1970: the commit checked out was made, or a file not committed yet
+    /// was written, whichever is later.
+    pub last_change: Option<f64>,
+    /// When a commit that was checked out was made, by its hash.
+    head_time: Option<(String, Option<f64>)>,
     /// Changed lines left out of the next commit, by file: the rest of a ticked file goes in.
     pub excluded_lines: HashMap<String, HashSet<ChangeLine>>,
     pub commit_message: crate::text_field::TextField,
@@ -235,6 +270,8 @@ pub struct Project {
     pub activity: Option<String>,
     /// A network operation, which can be stopped; a checkout runs to its end.
     pub activity_cancel: Option<git::CancelToken>,
+    /// A push without its dialog is being looked into, up to `activity`: pressed again, there is nothing to do.
+    pub push_begins: bool,
     /// `.git`, or a linked worktree's own directory, where git keeps the marker of a merge in progress.
     git_directory: Option<PathBuf>,
     /// What the left side shows for a file in conflict.
@@ -264,9 +301,9 @@ pub struct Project {
     pub tree_selected_id: Option<String>,
     /// Every row picked in the tree (Ctrl+click, Shift+click, Ctrl+A; #124); the list keeps it in step with the main one.
     pub tree_selected_ids: HashSet<String>,
-    pub tree_expanded: HashSet<String>,
+    pub tree_expanded: Versioned<HashSet<String>>,
     pub tree_filter: crate::text_field::TextField,
-    pub tree_matches: Vec<Ranked>,
+    pub tree_matches: Versioned<Vec<Ranked>>,
     pub tree_version: u64,
     pub is_loading_tree: bool,
     /// Set to scroll the tree to its selection.
@@ -297,7 +334,7 @@ pub struct Project {
     pub has_more_commits: bool,
     pub is_loading_log: bool,
     pub selected_commit_id: Option<String>,
-    pub commit_files: Vec<FileChange>,
+    pub commit_files: Versioned<Vec<FileChange>>,
     pub commit_body: String,
     /// The branches that hold the selected commit (#82), local ones first; None while they are read.
     pub commit_branches: Option<Vec<String>>,
@@ -314,6 +351,8 @@ pub struct Project {
     pub selected_commit_file_id: Option<String>,
     pub commit_collapsed: HashSet<String>,
     pub log_stale: bool,
+    /// Git's state may have changed since the docked graph (#165) was read.
+    pub graph_stale: bool,
 
     // History.
     /// The Log lists this file's (or these lines') commits instead of a branch's.
@@ -324,7 +363,7 @@ pub struct Project {
     // Comparison.
     /// The Changes tab lists what differs from this commit instead of the local changes.
     pub comparison: Option<Comparison>,
-    pub compare_changes: Vec<FileChange>,
+    pub compare_changes: Versioned<Vec<FileChange>>,
     pub compare_selected_id: Option<String>,
     pub compare_collapsed: HashSet<String>,
     pub is_loading_compare: bool,
@@ -333,6 +372,9 @@ pub struct Project {
     pub compare_counts: Option<CompareCounts>,
 
     watcher: Option<FileWatcher>,
+    /// A watch is being set up in the background; the number tells a stopped one from the current one.
+    is_starting_watch: bool,
+    watch_generation: u64,
     /// A repository inside WSL: Windows hears of no change on a distro's share, so its status is asked for again every
     /// few seconds instead of watched (issue #7).
     polls: bool,
@@ -350,7 +392,7 @@ pub struct Project {
     file_index_running: bool,
     /// Wanted the file list while it was being read: run again once it is in.
     file_index_waiters: Vec<Box<dyn FnOnce(&mut Project, std::sync::Arc<Vec<String>>)>>,
-    tree_index: Option<FileTreeIndex>,
+    tree_index: Versioned<Option<FileTreeIndex>>,
     /// The tree's paths, shared with the thread that filters them.
     tree_paths: std::sync::Arc<Vec<String>>,
     tree_running: bool,
@@ -364,28 +406,50 @@ pub struct Project {
     pub shows_ignored: bool,
 }
 
+/// What `find_last_change` gives: when the commit checked out was made (by its hash), and the project's last change.
+type LastChange = (Option<(String, Option<f64>)>, Option<f64>);
+
+/// When a project last changed (#142), off the main thread. `known`: when the commit checked out before was made.
+fn find_last_change(root: &Path, status: &RepoStatus, known: Option<(String, Option<f64>)>) -> LastChange {
+    let head = status.head_oid.as_ref().map(|oid| match known {
+        Some((hash, time)) if hash == *oid => (hash, time),
+        _ => (oid.clone(), git::head_time(root)),
+    });
+    let paths: Vec<String> = status.changes.iter().map(|c| c.path.clone()).collect();
+    let written = crate::core::host::last_modified(root, &paths);
+    // A clock that is ahead, or a file dated in the future, does not keep a project first for good.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(f64::INFINITY, |d| d.as_secs_f64());
+    let last = [head.as_ref().and_then(|h| h.1), written].into_iter().flatten().max_by(f64::total_cmp).map(|t| t.min(now));
+    (head, last)
+}
+
 impl Project {
     pub fn new(id: ProjectId, url: PathBuf) -> Self {
         let name = url.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| url.display().to_string());
         Project {
             id,
+            computer: crate::core::ssh::location(&url).map(|at| at.target),
             url,
             name: name.clone(),
             folder_name: name,
             display_name: None,
             jobs: Jobs::default(),
             events: Vec::new(),
-            status: RepoStatus::default(),
+            status: Default::default(),
             has_loaded: false,
             is_refreshing: false,
             error_message: None,
             tab: ProjectTab::Changes,
+            shows_files: false,
             selected_change_id: None,
             selected_change_ids: HashSet::new(),
             collapsed: HashSet::new(),
             filter: Default::default(),
             commit_overrides: HashMap::new(),
             uses_staging_area: false,
+            tracks_last_change: false,
+            last_change: None,
+            head_time: None,
             excluded_lines: HashMap::new(),
             commit_message: crate::text_field::TextField::multiline(),
             is_committing: false,
@@ -395,6 +459,7 @@ impl Project {
             amend_draft: None,
             activity: None,
             activity_cancel: None,
+            push_begins: false,
             git_directory: None,
             worktree_of: None,
             is_derived: false,
@@ -413,9 +478,9 @@ impl Project {
             follows_list: true,
             tree_selected_id: None,
             tree_selected_ids: HashSet::new(),
-            tree_expanded: HashSet::new(),
+            tree_expanded: Default::default(),
             tree_filter: Default::default(),
-            tree_matches: Vec::new(),
+            tree_matches: Default::default(),
             tree_version: 0,
             is_loading_tree: false,
             tree_reveal: false,
@@ -434,7 +499,7 @@ impl Project {
             has_more_commits: true,
             is_loading_log: false,
             selected_commit_id: None,
-            commit_files: Vec::new(),
+            commit_files: Default::default(),
             commit_body: String::new(),
             commit_branches: None,
             branches_generation: 0,
@@ -445,16 +510,19 @@ impl Project {
             selected_commit_file_id: None,
             commit_collapsed: HashSet::new(),
             log_stale: false,
+            graph_stale: false,
             history: None,
             history_paths: HashMap::new(),
             comparison: None,
-            compare_changes: Vec::new(),
+            compare_changes: Default::default(),
             compare_counts: None,
             compare_selected_id: None,
             compare_collapsed: HashSet::new(),
             is_loading_compare: false,
             compare_error: None,
             watcher: None,
+            is_starting_watch: false,
+            watch_generation: 0,
             polls: false,
             poll_due: false,
             refresh_running: false,
@@ -468,7 +536,7 @@ impl Project {
             file_index_stale: true,
             file_index_running: false,
             file_index_waiters: Vec::new(),
-            tree_index: None,
+            tree_index: Default::default(),
             tree_paths: Default::default(),
             tree_running: false,
             tree_reload_queued: false,
@@ -489,6 +557,12 @@ impl Project {
         }
     }
 
+    /// Brings a tab of the list up, over the file tree as well when that is one of them (#167).
+    pub fn show_tab(&mut self, tab: ProjectTab) {
+        self.tab = tab;
+        self.shows_files = false;
+    }
+
     /// Each changed file once, staged or not: for counting files and marking them, not for the list.
     pub fn changed_files(&self) -> &[FileChange] {
         &self.status.changes
@@ -503,9 +577,8 @@ impl Project {
         self.git_directory.as_deref()
     }
 
-    /// Runs what finished in the background, and what is due. Returns when it next wants to run. A repository that
-    /// cannot be watched is looked at again every `poll_every`.
-    pub fn tick(&mut self, visible: bool, poll_every: Duration) -> Option<Instant> {
+    /// Runs what finished in the background, and what is due. Returns when it next wants to run.
+    pub fn tick(&mut self, visible: bool) -> Option<Instant> {
         Jobs::run(self, |p| &mut p.jobs);
         if self.refresh_at.is_some_and(|t| t <= Instant::now()) {
             self.refresh_at = None;
@@ -515,23 +588,33 @@ impl Project {
                 self.needs_refresh_when_visible = true;
             }
         }
-        // Not while a refresh runs: its end wakes the loop, and a deadline already past would spin it.
-        let polling = self.polls && !self.is_dormant && self.has_loaded && !self.refresh_running && self.refresh_at.is_none();
-        let mut poll_at = None;
-        if polling && visible {
-            let at = if self.poll_due { Instant::now() } else { self.last_refresh.map_or_else(Instant::now, |t| t + poll_every) };
-            if at <= Instant::now() {
-                self.poll_due = false;
-                self.run_refresh(true);
-            } else {
-                poll_at = Some(at);
-            }
-        }
         if self.tree_flash.as_ref().is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(900)) {
             self.tree_flash = None;
         }
         let flash = self.tree_flash.as_ref().map(|(_, at)| *at + Duration::from_millis(900));
-        [self.refresh_at, flash, poll_at].into_iter().flatten().min()
+        [self.refresh_at, flash].into_iter().flatten().min()
+    }
+
+    /// How the next look at a repository that cannot be watched is planned (`polling::plan`). None for one that is
+    /// watched or folded away, and for one that is about to be read anyway.
+    pub fn polled(&self, on_screen: bool) -> Option<Polled<'_>> {
+        let is_idle = self.has_loaded && self.refresh_at.is_none();
+        (self.polls && !self.is_dormant && (self.refresh_running || is_idle)).then(|| Polled {
+            computer: self.computer.as_ref(),
+            on_screen,
+            is_busy: self.refresh_running,
+            last: self.last_refresh.filter(|_| !self.poll_due),
+        })
+    }
+
+    /// Looks at a repository that cannot be watched, now that its turn has come.
+    pub fn poll(&mut self) {
+        self.run_refresh(true);
+    }
+
+    /// Whether a refresh is on its way or due, so that `last_change` may be about to move.
+    pub fn is_being_read(&self) -> bool {
+        !self.is_dormant && (self.refresh_running || self.refresh_at.is_some() || self.needs_refresh_when_visible || (self.polls && self.poll_due))
     }
 
     /// The window came back to the front: a repository that is not watched is looked at straight away, for what changed
@@ -565,8 +648,13 @@ impl Project {
         self.commit_overrides.get(&change.path).copied().unwrap_or(change.kind != ChangeKind::Untracked)
     }
 
+    /// The files that go into the next commit, without a copy of each: the commit box looks at every frame.
+    pub fn included(&self) -> impl Iterator<Item = &FileChange> {
+        self.changes().iter().filter(|c| self.is_included(c))
+    }
+
     pub fn included_changes(&self) -> Vec<FileChange> {
-        self.changes().iter().filter(|c| self.is_included(c)).cloned().collect()
+        self.included().cloned().collect()
     }
 
     /// A file's tick in the Changes list: mixed when some of its lines stay out of the commit.
@@ -671,7 +759,7 @@ impl Project {
     // MARK: Watching and refresh
 
     pub fn start_watching(&mut self) {
-        if self.watcher.is_some() || self.polls || self.is_dormant {
+        if self.watcher.is_some() || self.is_starting_watch || self.polls || self.is_dormant {
             return;
         }
         // A watch on the share would start and never report anything; a folder on another computer (#13) cannot be
@@ -681,19 +769,54 @@ impl Project {
             return;
         }
         let poster = self.jobs.poster();
-        self.watcher = FileWatcher::new(&self.url, move |_, git_state_changed| {
-            poster.post(move |p: &mut Project| {
-                p.file_index_stale = true;
-                if git_state_changed && !p.commits.is_empty() {
-                    p.log_stale = true;
+        let url = self.url.clone();
+        self.watch_generation += 1;
+        let generation = self.watch_generation;
+        self.is_starting_watch = true;
+        // In the background: Linux is told of every folder below the repository one by one, seconds of work in a big
+        // one, and a folder of repositories starts as many watches as it holds (#121).
+        self.jobs.spawn(
+            move || {
+                let started = Instant::now();
+                let watcher = FileWatcher::new(&url, move |_, git_state_changed| {
+                    poster.post(move |p: &mut Project| {
+                        p.file_index_stale = true;
+                        if git_state_changed {
+                            p.graph_stale = true;
+                            p.log_stale |= !p.commits.is_empty();
+                        }
+                        p.schedule_refresh();
+                    });
+                });
+                (watcher.ok(), started.elapsed())
+            },
+            move |p: &mut Project, (watcher, took): (Option<FileWatcher>, Duration)| {
+                // Stopped meanwhile: this watch goes.
+                if p.watch_generation != generation {
+                    return;
                 }
-                p.schedule_refresh();
-            });
-        })
-        .ok();
+                p.is_starting_watch = false;
+                // The system refused (Linux has a limit on watched folders): looked at every few seconds instead.
+                p.polls = watcher.is_none();
+                p.watcher = watcher;
+                // What changed before the watch was in place was not reported.
+                if took > Duration::from_millis(100) {
+                    p.file_index_stale = true;
+                    p.schedule_refresh();
+                }
+            },
+        );
+    }
+
+    /// The system tells of what changes in the folder.
+    #[cfg(test)]
+    pub fn is_watched(&self) -> bool {
+        self.watcher.is_some()
     }
 
     pub fn stop_watching(&mut self) {
+        self.watch_generation += 1;
+        self.is_starting_watch = false;
         self.watcher = None;
         self.polls = false;
     }
@@ -722,21 +845,28 @@ impl Project {
             return;
         }
         self.refresh_running = true;
+        self.poll_due = false;
         self.is_refreshing = !quietly;
         self.needs_refresh_when_visible = false;
         let url = self.url.clone();
         let known = self.git_directory.clone();
         let staging = self.uses_staging_area;
+        let (tracks, head_time) = (self.tracks_last_change, self.head_time.clone());
         self.jobs.spawn(
             move || {
                 let _turn = StatusTurn::take();
                 let directory = known.or_else(|| remote::git_directory(&url));
                 let status = git::status_with(&url, directory.as_deref(), staging);
                 let prepared = directory.as_deref().and_then(remote::prepared_message);
-                (directory, status, prepared)
+                let change = status.as_ref().ok().filter(|_| tracks).map(|status| find_last_change(&url, status, head_time));
+                (directory, status, prepared, change)
             },
-            |p: &mut Project, (directory, status, prepared): (Option<PathBuf>, git::Result<RepoStatus>, Option<String>)| {
+            |p: &mut Project, (directory, status, prepared, change): (Option<PathBuf>, git::Result<RepoStatus>, Option<String>, Option<LastChange>)| {
                 p.git_directory = directory;
+                if let Some((head_time, last_change)) = change {
+                    p.head_time = head_time;
+                    p.last_change = last_change;
+                }
                 match status {
                     Ok(fresh) => {
                         // A merge that stopped for conflicts has its commit message ready; it goes in the box, as in the IDE.
@@ -762,17 +892,16 @@ impl Project {
                             fresh.changes.iter().map(|c| (c.path.as_str(), c.kind != ChangeKind::Untracked)).collect();
                         p.commit_overrides.retain(|k, v| standard.get(k.as_str()).is_some_and(|s| s != v));
                         p.excluded_lines.retain(|k, _| paths.contains(k.as_str()));
-                        if fresh != p.status {
+                        if fresh != *p.status {
                             // Unwatched, a different status is the only sign that files came or went, or that HEAD
                             // moved (a commit or a checkout in a terminal).
                             if p.polls {
                                 p.file_index_stale = true;
                                 let moved = fresh.head_oid != p.status.head_oid || fresh.branch != p.status.branch;
-                                if moved && !p.commits.is_empty() {
-                                    p.log_stale = true;
-                                }
+                                p.graph_stale |= moved && p.has_loaded;
+                                p.log_stale |= moved && !p.commits.is_empty();
                             }
-                            p.status = fresh;
+                            p.status = fresh.into();
                         }
                         p.error_message = None;
                     }
@@ -1120,7 +1249,7 @@ impl Project {
                         files.retain(|f| filter.holds(&f.change));
                     }
                     p.combined = Some(files.iter().map(|f| (f.change.path.clone(), (f.after.clone(), f.before.clone()))).collect());
-                    p.commit_files = files.into_iter().map(|f| f.change).collect();
+                    p.commit_files = files.into_iter().map(|f| f.change).collect::<Vec<_>>().into();
                     p.commit_body = message;
                     let keep =
                         p.selected_commit_file_id.clone().filter(|id| p.commit_files.iter().any(|f| ChangeRow::change_id(f) == *id));
@@ -1146,7 +1275,7 @@ impl Project {
                 if let Some(filter) = p.history.as_ref().filter(|f| f.folder) {
                     files.retain(|f| filter.holds(f));
                 }
-                p.commit_files = files;
+                p.commit_files = files.into();
                 p.commit_body = body;
                 p.combined = None;
                 // A file's history shows that file in each commit, under whatever name it had there.
@@ -1239,8 +1368,8 @@ impl Project {
                 let title = &comparison.title;
                 match files {
                     Some(files) => {
-                        if files != p.compare_changes {
-                            p.compare_changes = files;
+                        if files != *p.compare_changes {
+                            p.compare_changes = files.into();
                         }
                         p.compare_error = (!resolved).then(|| {
                             lf!("{title} no longer exists · showing the last commit found", "{title} 已不存在 · 显示的是上次找到的提交")
@@ -1363,7 +1492,7 @@ impl Project {
                     move || FileTreeIndex::new((*list).clone(), ignored, folder),
                     move |p: &mut Project, index: FileTreeIndex| {
                         p.tree_paths = std::sync::Arc::new(index.all_paths());
-                        p.tree_index = Some(index);
+                        p.tree_index = Some(index).into();
                         p.tree_version += 1;
                         if !p.tree_filter.text.is_empty() {
                             p.update_tree_filter();
@@ -1397,9 +1526,15 @@ impl Project {
         self.tree_index.as_ref()
     }
 
+    /// What `tree_rows` is made from: while none of it is written to, the rows are the same.
+    pub fn tree_rows_key(&self) -> [u64; 5] {
+        let filtering = !self.tree_filter.text.trim().is_empty();
+        [self.tree_index.version(), self.tree_expanded.version(), self.tree_matches.version(), self.status.version(), filtering.into()]
+    }
+
     /// The rows the tree shows right now: the fuzzy matches while filtering, otherwise the open directories.
     pub fn tree_rows(&self) -> Vec<TreeRow> {
-        let Some(index) = &self.tree_index else { return Vec::new() };
+        let Some(index) = self.tree_index() else { return Vec::new() };
         if !self.tree_filter.text.trim().is_empty() {
             return file_tree::match_rows(&self.tree_matches, self.changed_files(), |path| index.is_ignored_file(path));
         }
@@ -1429,7 +1564,7 @@ impl Project {
                 if !ranked.iter().any(|r| Some(TreeRow::file_id(&r.path)) == p.tree_selected_id) {
                     p.tree_selected_id = ranked.first().map(|r| TreeRow::file_id(&r.path));
                 }
-                p.tree_matches = ranked;
+                p.tree_matches = ranked.into();
             },
         );
     }
@@ -1446,7 +1581,7 @@ impl Project {
     /// Opens the directories above `path`, selects it and scrolls it into view. Returns false when the working tree
     /// has no such file.
     pub fn reveal_in_tree(&mut self, path: &str, flash: bool) -> bool {
-        if let Some(index) = &self.tree_index {
+        if let Some(index) = self.tree_index() {
             if !index.contains(path) {
                 return false;
             }

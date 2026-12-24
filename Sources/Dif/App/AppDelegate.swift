@@ -6,7 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The main window, with the user's project list.
     private var window: NSWindow!
     private let mainStore = AppStore()
-    /// The windows of one folder's repositories, oldest first (#27).
+    /// The windows of one folder's repositories (#27), and those comparing two texts (#135), oldest first.
     private var folderWindows: [(window: NSWindow, store: AppStore)] = []
     /// Folders being looked at for a window of their own, so that asking twice opens one.
     private var opening: Set<String> = []
@@ -67,6 +67,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainStore.bootstrap()
         mainStore.terminals.attach(to: window)
         installEventMonitor()
+        CommandNotifier.shared.onClick = { [weak self] session, project in self?.showTerminal(session, project: project) }
+        if mainStore.settings.notifyCommandEnd { CommandNotifier.shared.start() }
         AppEnvironment.updater?.start()
         // Finder's Services menu: Open in DiffCode (#27). A version launched for the first time has the system read the
         // services again, so the menu has it without logging out.
@@ -134,6 +136,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// The notification of a finished command was clicked (#134): its window comes forward, with its terminal.
+    private func showTerminal(_ session: UUID, project: UUID?) {
+        NSApp.activate(ignoringOtherApps: true)
+        let owner = stores.first { $0.terminals.session(session) != nil } ?? stores.first { store in project.map { store.project($0) != nil } == true }
+        guard let owner else { return showMainWindow() }
+        bringForward(owner)
+        _ = owner.terminals.reveal(session: session, project: project)
     }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
@@ -309,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         mainStore.settings.save()
         for store in stores { store.terminals.terminateAll() }
+        CommandNotifier.shared.clear()
         DiffLoader.cleanup()
         // Here, not when Restart is clicked: by now nothing can call the quit off.
         if relaunchAfterQuit { relaunchWhenGone() }
@@ -316,11 +328,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         stores.forEach { $0.visibilityChanged() }
+        stores.forEach { $0.reorderProjects(after: 0.3, within: 2) }
+        CommandNotifier.shared.clear()
+        CommandNotifier.shared.refresh()
         // A theme file edited meanwhile shows its new colours; one added to the folder is listed.
         ThemeLibrary.shared.reloadIfChanged()
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        stores.forEach { $0.terminals.leftFront() }
         stores.forEach { $0.visibilityChanged() }
     }
 
@@ -344,12 +360,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1360, height: 840),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
-        window.title = store.single?.title ?? appName
+        window.title = store.comparesTexts ? L("Compare Text", "比较文本")
+            : store.folders != nil ? L("Compare Folders", "比较文件夹") : store.single?.title ?? appName
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
-        window.minSize = NSSize(width: 880, height: 520)
+        window.minSize = store.comparesTexts ? NSSize(width: 560, height: 320)
+            : store.folders != nil ? NSSize(width: 720, height: 400) : NSSize(width: 880, height: 520)
         window.backgroundColor = Palette.window
         // A diff viewer has no use for wide colour; 8-bit sRGB halves the size of every backing store.
         window.depthLimit = .twentyfourBitRGB
@@ -363,9 +381,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.toolbarStyle = .unifiedCompact
         }
 
-        let host = NSHostingView(rootView: RootView().environment(store))
-        host.sizingOptions = []
-        window.contentView = host
+        if store.comparesTexts {
+            let host = NSHostingView(rootView: TextComparisonView().environment(store))
+            host.sizingOptions = []
+            window.contentView = host
+        } else if let folders = store.folders {
+            let host = NSHostingView(rootView: FolderComparisonView(folders: folders).environment(store))
+            host.sizingOptions = []
+            window.contentView = host
+        } else {
+            let host = NSHostingView(rootView: RootView().environment(store))
+            host.sizingOptions = []
+            window.contentView = host
+        }
         window.delegate = self
 
         store.window = window
@@ -420,14 +448,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// A new window of one folder: as big as the window in front, a step down and to the right of it.
-    private func place(_ new: NSWindow) {
+    /// Opens a window that compares two texts (#135). Each time a new one: closing it drops its texts.
+    func openTextComparison() {
+        let store = AppStore(comparesTexts: true)
+        let window = makeWindow(for: store)
+        place(window, size: NSSize(width: 1100, height: 700))
+        folderWindows.append((window, store))
+        store.bootstrap()
+        window.makeKeyAndOrderFront(nil)
+        // Ready to paste into the left side.
+        DispatchQueue.main.async { store.viewer.focusCanvas() }
+    }
+
+    /// Opens a window that compares two folders (#146), empty: they are picked or dropped there.
+    @discardableResult
+    func openFolderComparison() -> AppStore {
+        let store = AppStore(comparesFolders: true)
+        let window = makeWindow(for: store)
+        place(window, size: NSSize(width: 1240, height: 780))
+        folderWindows.append((window, store))
+        store.bootstrap()
+        window.makeKeyAndOrderFront(nil)
+        return store
+    }
+
+    /// A new window of one folder: as big as the window in front, a step down and to the right of it. One of another
+    /// kind has a `size` of its own.
+    private func place(_ new: NSWindow, size: NSSize? = nil) {
         let front = store(for: NSApp.keyWindow)?.window ?? (window.isVisible ? window : folderWindows.last?.window)
+        if let size { new.setContentSize(size) }
         guard let front, front.isVisible, !front.styleMask.contains(.fullScreen) else {
             new.center()
             return
         }
         var frame = front.frame
+        if size != nil {
+            frame.origin.y = frame.maxY - new.frame.height
+            frame.size = new.frame.size
+        }
         frame.origin.x += 28
         frame.origin.y -= 28
         new.setFrame(new.constrainFrameRect(frame, to: front.screen), display: false)
@@ -672,7 +730,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let id = command.id
             let item = ClosureMenuItem(title, key: key, modifiers: modifiers) { [weak self] in self?.command(id)?.action() }
             if command.isEnabled != nil {
-                item.enabledWhen = { [weak self] in self?.command(id)?.isEnabled?() ?? false }
+                item.enabledWhen = { [weak self] in self?.store.offers(id) == true && self?.command(id)?.isEnabled?() ?? false }
+            } else {
+                item.enabledWhen = { [weak self] in self?.store.offers(id) == true }
             }
             target.addItem(item)
         }

@@ -6,12 +6,15 @@ import SwiftUI
 struct GroupPanel: View {
     let folder: String
     @Environment(AppStore.self) private var store
+    @State private var kept = Kept<ListingKey, ChangeListing>()
 
     var body: some View {
         @Bindable var store = store
         let members = store.groupProjects(folder)
-        let info = store.groupMembers(folder, projects: members)
-        let rows = store.groupRows(info)
+        let listing = kept.value(for: store.groupListingKey(folder, members)) { store.groupListing(store.groupMembers(folder, projects: members)) }
+        let rows = listing.rows
+        // Read here, so that a tick changing draws the rows again.
+        let _ = members.forEach { _ = ($0.commitOverrides, $0.excludedLines) }
         let total = members.reduce(0) { $0 + $1.changedFiles.count }
         VStack(spacing: 0) {
             tabs(total: total)
@@ -32,7 +35,7 @@ struct GroupPanel: View {
                     } else if rows.isEmpty {
                         EmptyListState(symbol: "line.3.horizontal.decrease.circle", title: L("No files match", "没有匹配的文件"), detail: "")
                     } else {
-                        list(rows, info)
+                        list(listing, members)
                     }
                     if total > 0 {
                         GroupCommitPanel(folder: folder, members: members, columnHeight: proxy.size.height)
@@ -44,13 +47,14 @@ struct GroupPanel: View {
         .onChange(of: store.currentProject?.selectedChangeID) { _, _ in store.followActiveSelection() }
     }
 
-    private func list(_ rows: [ChangeRow], _ members: [GroupChangeTree.Member]) -> some View {
+    private func list(_ listing: ChangeListing, _ members: [Project]) -> some View {
         @Bindable var store = store
-        let ticks = store.groupInclusions(rows, members: members)
+        let rows = listing.rows
         return KeyboardList(rows: rows,
                             selection: Binding(get: { store.groupSelection }, set: { store.pickInGroup($0) }),
                             multiSelection: $store.groupSelectedIDs,
                             focusToken: store.listFocusToken,
+                            holdsPlace: folder,
                             onKey: { event, row in handleKey(event, row, rows) },
                             onDoubleClick: { row in
                                 if row.file != nil { store.focusViewer() } else { store.toggleGroupRow(row) }
@@ -59,7 +63,7 @@ struct GroupPanel: View {
                             dragURLs: { row in
                                 store.groupEditTargets(for: row, in: folder).flatMap { $0.project.existingURLs($0.files) }
                             }) { row, _, _ in
-            ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: ticks[row.id],
+            ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: store.groupInclusion(row, members: members, listing),
                           staging: store.settings.useStagingArea, onToggleInclusion: { store.toggleGroupInclusion(store.groupFiles(for: [row.id], in: folder)) }) {
                 store.toggleGroupRow(row)
             }
@@ -95,7 +99,7 @@ struct GroupPanel: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, store.isUnderTrafficLights(.list) ? 78 : 8)
+        .padding(.leading, store.isUnderTrafficLights(.list) ? store.trafficLightsRoom : 8)
         .padding(.trailing, 8)
         .frame(height: store.titlebarHeight)
         .clipped()
@@ -153,6 +157,7 @@ struct GroupPanel: View {
             }
             menu.addItem(.separator())
             addEditItems(rollback: rollback, delete: delete, to: menu)
+            addPatchItems(targets, to: menu)
             store.addOpenInEditorItem(to: menu, root: project.url, path: file.path)
             if !project.isRemote {
                 menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
@@ -163,6 +168,7 @@ struct GroupPanel: View {
             return menu
         }
         addEditItems(rollback: rollback, delete: delete, to: menu)
+        addPatchItems(targets, to: menu)
         menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { store.toggleGroupRow(row) })
         menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { store.expandAllInGroup(folder) })
         if case .repository = row.kind, let project = target {
@@ -175,6 +181,14 @@ struct GroupPanel: View {
             }
         }
         return menu
+    }
+
+    /// "Create Patch…" and "Copy as Patch" (#141): a patch is of one repository.
+    private func addPatchItems(_ targets: [(project: Project, files: [FileChange])], to menu: NSMenu) {
+        let parts = targets.filter { $0.files.contains(where: PatchFile.takes) }
+        guard parts.count == 1 else { return }
+        store.addPatchItems(to: menu, .changes(parts[0].files), in: parts[0].project)
+        menu.addItem(.separator())
     }
 
     private func addEditItems(rollback: [(Project, [FileChange])], delete: [(Project, [FileChange])], to menu: NSMenu) {
@@ -203,20 +217,11 @@ struct GroupCommitPanel: View {
 
     var body: some View {
         @Bindable var settings = store.settings
-        let picked = members.filter { !$0.includedChanges.isEmpty }
-        let included = picked.reduce(0) { $0 + $1.includedChanges.count }
+        let picked = members.map(\.commitTotals).filter { $0.files > 0 }
+        let included = picked.reduce(0) { $0 + $1.files }
         let total = members.reduce(0) { $0 + $1.changes.count }
-        // In the staging-area mode (#35) lines left out are the index's business: its counts are exact.
-        let partial = picked.reduce(0) { sum, project in
-            project.isStaging ? sum : sum + project.includedChanges.filter { project.excludedLines[$0.path]?.isEmpty == false }.count
-        }
-        let (added, deleted) = picked.reduce((0, 0)) { sum, project in
-            let out = project.isStaging ? [] : project.includedChanges.compactMap { project.excludedLines[$0.path] }
-            let outAdded = out.reduce(0) { $0 + $1.filter { !$0.removed }.count }, outRemoved = out.reduce(0) { $0 + $1.filter(\.removed).count }
-            let add = max(0, project.includedChanges.reduce(0) { $0 + ($1.additions ?? 0) } - outAdded)
-            let del = max(0, project.includedChanges.reduce(0) { $0 + ($1.deletions ?? 0) } - outRemoved)
-            return (sum.0 + add, sum.1 + del)
-        }
+        let partial = picked.reduce(0) { $0 + $1.partial }
+        let added = picked.reduce(0) { $0 + $1.added }, deleted = picked.reduce(0) { $0 + $1.deleted }
         let message = Binding(get: { store.groupMessage(folder) }, set: { store.groupMessages[folder] = $0 })
         let canCommit = included > 0 && !store.isGroupCommitting
             && !message.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -243,6 +248,7 @@ struct GroupCommitPanel: View {
                         .padding(.horizontal, 4)
                         .padding(.top, 5)
                         .frame(maxHeight: .infinity)
+                    GenerationStatus(target: .group(folder))
                     HStack(spacing: 8) {
                         Spacer(minLength: 4)
                         if AppEnvironment.canRunAI {

@@ -4,6 +4,21 @@ import Observation
 /// What the list column shows. The file tree lives in the sidebar and is always there.
 enum ProjectTab: String { case changes, log }
 
+/// What changes when a linked work tree is added to a repository or goes from it.
+enum WorktreesStamp: Equatable {
+    /// When the folder git keeps them in last changed; nil without one.
+    case folder(Date?)
+    /// On another computer (#166), those the look at its status found.
+    case listed(String)
+
+    var isNone: Bool {
+        switch self {
+        case .folder(let changed): changed == nil
+        case .listed(let found): found.isEmpty
+        }
+    }
+}
+
 /// The Log narrowed to one file's commits, or to the commits that changed some of its lines.
 struct HistoryFilter: Equatable {
     /// The file's path in `rev`, or the folder's.
@@ -71,6 +86,13 @@ struct LogRange: Equatable {
     var newerSide: Bool
     /// Said over the list in place of "Commits only on …": what a push sends (#96).
     var heading: String?
+    /// The push those commits belong to, when it is not the plain one (#143): the heading has a button for it.
+    var push: Push?
+
+    struct Push: Equatable {
+        var local: String
+        var target: Git.RemoteBranch
+    }
 
     var revisions: [String] { [include, "^" + exclude] }
 }
@@ -145,7 +167,7 @@ final class Project: Identifiable {
     /// What the project goes by wherever it shows.
     var name: String { displayName ?? folderName }
 
-    var status = RepoStatus()
+    var status = RepoStatus() { didSet { versions.status = ListVersion.next() } }
     var hasLoaded = false
     var isRefreshing = false
     var errorMessage: String?
@@ -159,8 +181,8 @@ final class Project: Identifiable {
     var isDerived = false
     /// Folded away in the sidebar (only a derived work tree is): no watching and no status until it is in sight.
     @ObservationIgnored var isDormant = false
-    /// When the folder git keeps its work trees in last changed, as of the last look at them (nil: never looked).
-    @ObservationIgnored var worktreesStamp: Date??
+    /// What git kept of its work trees, as of the last look at them (nil: never looked).
+    @ObservationIgnored var worktreesStamp: WorktreesStamp?
 
     /// The project's own icon (its app's, its site's…), shown in the list in place of the monogram; nil while none
     /// was found. Looked for once the row first shows, and again on Refresh.
@@ -168,8 +190,14 @@ final class Project: Identifiable {
     @ObservationIgnored private var iconLooked = false
 
     var tab: ProjectTab = .changes {
-        didSet { if tab != oldValue { viewerClosed = false; revisionView = nil } }
+        didSet {
+            if showsFiles { showsFiles = false }
+            if tab != oldValue { viewerClosed = false; revisionView = nil }
+        }
     }
+    /// With the file tree as a tab of the list (#167), it is the one on top, over `tab`. Bringing either of those up
+    /// (setting `tab`, to the same one too) puts it away.
+    var showsFiles = false
     /// The file on screen was closed with the × in the viewer's header (#87): the viewer shows nothing, rather than the
     /// list's first file, until a file is picked again. Picking anything, in a list, the tree or a search, lets go of it.
     var viewerClosed = false
@@ -220,6 +248,8 @@ final class Project: Identifiable {
     /// A network operation, which can be stopped; a checkout runs to its end.
     var activityCancellable = false
     @ObservationIgnored var activityTask: Task<Void, Never>?
+    /// A push without its dialog is being looked into, up to `activity`: pressed again, there is nothing to do.
+    @ObservationIgnored var pushBegins = false
     /// `.git`, or a linked worktree's own directory, where git keeps the marker of a merge in progress.
     @ObservationIgnored private(set) var gitDirectory: URL?
     /// What the left side shows for a file in conflict.
@@ -260,9 +290,9 @@ final class Project: Identifiable {
     }
     /// Every row picked in the tree (⌘-click, ⇧-click, ⌘A; #124), `treeSelectedID` among them.
     var treeSelectedIDs: Set<String> = []
-    var treeExpanded: Set<String> = []
+    var treeExpanded: Set<String> = [] { didSet { versions.treeExpanded = ListVersion.next() } }
     var treeFilter = ""
-    var treeMatches: [Fuzzy.Ranked] = []
+    var treeMatches: [Fuzzy.Ranked] = [] { didSet { versions.treeMatches = ListVersion.next() } }
     /// Bumped whenever the file index is rebuilt.
     var treeVersion = 0
     var isLoadingTree = false
@@ -316,7 +346,7 @@ final class Project: Identifiable {
     var selectedCommitID: String? {
         didSet { if selectedCommitID != oldValue { revisionView = nil } }
     }
-    var commitFiles: [FileChange] = []
+    var commitFiles: [FileChange] = [] { didSet { versions.commitFiles = ListVersion.next() } }
     var commitBody = ""
     /// The branches that hold the selected commit (#82), local ones first; nil while they are read.
     var commitBranches: [String]?
@@ -344,7 +374,7 @@ final class Project: Identifiable {
     // Comparison
     /// The Changes tab lists what differs from this commit instead of the local changes.
     var comparison: Comparison?
-    var compareChanges: [FileChange] = []
+    var compareChanges: [FileChange] = [] { didSet { versions.compareChanges = ListVersion.next() } }
     var compareSelectedID: String? {
         didSet {
             if compareSelectedID != nil { viewerClosed = false }
@@ -356,9 +386,8 @@ final class Project: Identifiable {
     var compareError: String?
 
     @ObservationIgnored private var watcher: FileWatcher?
-    /// A repository on another computer (#13) has no file events: it is asked again every few seconds instead.
-    @ObservationIgnored private var pollTimer: Timer?
-    @ObservationIgnored private var pollTicks = 0
+    /// A repository on another computer (#13) has no file events: the store looks at it every few seconds instead.
+    @ObservationIgnored private var isPolled = false
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshQueued = false
     @ObservationIgnored private var refreshScheduled = false
@@ -383,6 +412,12 @@ final class Project: Identifiable {
     @ObservationIgnored var showsIgnored = false
     /// The staging-area mode (#35): the list is the index's two halves, a tick stages, and Commit takes the index.
     var usesStagingArea = false
+    /// When the project last changed, in seconds since 1970: the commit checked out was made, or a file not committed yet
+    /// was written, whichever is later. Found by each refresh, only while the list is ordered by it (#142).
+    @ObservationIgnored private(set) var lastChange: TimeInterval?
+    @ObservationIgnored private var headTime: (oid: String, time: TimeInterval?)?
+    /// Whether a refresh is on its way or due, so that `lastChange` may be about to move.
+    var isBeingRead: Bool { !needsAccess && !isDormant && (isRefreshing || refreshScheduled || needsRefreshWhenVisible) }
     /// In the mode, once the status has been read split: until then the list stays as it was rather than empty.
     var isStaging: Bool { usesStagingArea && status.isSplit }
 
@@ -404,7 +439,7 @@ final class Project: Identifiable {
     var isRemote: Bool { url.isSSH }
 
     /// The Changes list: each changed file once, or in the staging-area mode what is staged, then what is not.
-    var changes: [FileChange] { isStaging ? status.staged + status.unstaged : status.changes }
+    var changes: [FileChange] { isStaging ? status.split : status.changes }
 
     /// Each changed file once, staged or not: for counting files and marking them, not for the list.
     var changedFiles: [FileChange] { status.changes }
@@ -416,6 +451,67 @@ final class Project: Identifiable {
     }
 
     var includedChanges: [FileChange] { changes.filter(isIncluded) }
+
+    /// What the next commit takes, for the line over its message.
+    struct CommitTotals {
+        var files = 0, partial = 0, added = 0, deleted = 0
+    }
+
+    var commitTotals: CommitTotals {
+        let staging = isStaging, excludedLines = excludedLines
+        var totals = CommitTotals()
+        for change in changes where isIncluded(change) {
+            totals.files += 1
+            totals.added += change.additions ?? 0
+            totals.deleted += change.deletions ?? 0
+            // Lines left out of a file do not count. In the staging-area mode (#35), the index's own counts are exact.
+            guard !staging, let out = excludedLines[change.path], !out.isEmpty else { continue }
+            totals.partial += 1
+            totals.added -= out.reduce(0) { $0 + ($1.removed ? 0 : 1) }
+            totals.deleted -= out.reduce(0) { $0 + ($1.removed ? 1 : 0) }
+        }
+        totals.added = max(0, totals.added)
+        totals.deleted = max(0, totals.deleted)
+        return totals
+    }
+
+    /// Which write each value the lists are made from is at (`ListVersion`). Read through the functions below, which
+    /// also read the value: a view that keeps rows by its number is drawn again when it is written to.
+    private struct Versions {
+        var status = 0, commitFiles = 0, compareChanges = 0, treeExpanded = 0, treeMatches = 0
+    }
+    @ObservationIgnored private var versions = Versions()
+
+    var changesPart: ListingKey.Part {
+        _ = status
+        return ListingKey.Part(project: id, version: versions.status, isStaging: isStaging, collapsed: collapsed)
+    }
+
+    var comparePart: ListingKey.Part {
+        _ = compareChanges
+        return ListingKey.Part(project: id, version: versions.compareChanges, collapsed: compareCollapsed)
+    }
+
+    var commitPart: ListingKey.Part {
+        _ = commitFiles
+        return ListingKey.Part(project: id, version: versions.commitFiles, collapsed: commitCollapsed)
+    }
+
+    /// What `treeRows` is made from.
+    struct TreeRowsKey: Equatable {
+        var project: UUID
+        var index: Int
+        var expanded: Int
+        var matches: Int
+        var status: Int
+        var isFiltering: Bool
+    }
+
+    var treeRowsKey: TreeRowsKey {
+        _ = (status, treeExpanded, treeMatches)
+        return TreeRowsKey(project: id, index: treeVersion, expanded: versions.treeExpanded, matches: versions.treeMatches,
+                           status: versions.status, isFiltering: !treeFilter.trimmingCharacters(in: .whitespaces).isEmpty)
+    }
 
     /// A file's tick in the Changes list: mixed when some of its lines stay out of the commit.
     func inclusion(_ change: FileChange) -> Inclusion {
@@ -511,25 +607,9 @@ final class Project: Identifiable {
 
     // MARK: Watching and refresh
 
-    /// Seconds between looks at a repository on another computer: while DiffCode is in front, and behind other apps
-    /// (still in sight, as when an agent works in a terminal next to it).
-    static let remotePollSeconds = 5.0
-    static let remoteBackgroundPollTicks = 3
-
     func startWatching() {
         if isRemote {
-            guard pollTimer == nil, !isDormant else { return }
-            let timer = Timer(timeInterval: Self.remotePollSeconds, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.pollTicks += 1
-                    guard NSApp.isActive || self.pollTicks % Self.remoteBackgroundPollTicks == 0 else { return }
-                    self.scheduleRefresh()
-                }
-            }
-            timer.tolerance = 1
-            RunLoop.main.add(timer, forMode: .common)
-            pollTimer = timer
+            isPolled = !isDormant
             return
         }
         guard watcher == nil, !needsAccess, !isDormant else { return }
@@ -538,7 +618,10 @@ final class Project: Identifiable {
             DispatchQueue.main.async {
                 guard let self = project else { return }
                 self.fileIndexStale = true
-                if gitStateChanged, !self.commits.isEmpty { self.logStale = true }
+                if gitStateChanged {
+                    self.graphStale = true
+                    if !self.commits.isEmpty { self.logStale = true }
+                }
                 self.scheduleRefresh()
             }
         }
@@ -547,11 +630,19 @@ final class Project: Identifiable {
     func stopWatching() {
         watcher?.stop()
         watcher = nil
-        pollTimer?.invalidate()
-        pollTimer = nil
+        isPolled = false
+    }
+
+    /// How the next look at a repository on another computer is planned. nil for one on this Mac or folded away, and for
+    /// one that is about to be read anyway.
+    func polled(isOnScreen: Bool) -> Polling.Repository? {
+        guard isPolled, let computer = url.sshTarget, refreshTask != nil || (hasLoaded && !refreshScheduled) else { return nil }
+        return .init(computer: computer, isOnScreen: isOnScreen, isBusy: refreshTask != nil, last: lastRefresh)
     }
 
     @ObservationIgnored var logStale = false
+    /// Git's state may have changed since the docked graph (#165) was read.
+    @ObservationIgnored var graphStale = false
 
     /// Coalesces bursts of file events (a build can produce thousands) into at most ~1 refresh/second.
     func scheduleRefresh() {
@@ -604,8 +695,9 @@ final class Project: Identifiable {
                     if self.isRemote {
                         // What file events say for a folder on this Mac: the files changed, and git's state too.
                         self.fileIndexStale = true
-                        if fresh.headOID != self.status.headOID || fresh.branch != self.status.branch, !self.commits.isEmpty {
-                            self.logStale = true
+                        if fresh.headOID != self.status.headOID || fresh.branch != self.status.branch {
+                            if self.hasLoaded { self.graphStale = true }
+                            if !self.commits.isEmpty { self.logStale = true }
                         }
                     }
                     self.status = fresh
@@ -621,6 +713,7 @@ final class Project: Identifiable {
                     self.excludedLines = self.excludedLines.filter { paths.contains($0.key) }
                 }
                 self.errorMessage = nil
+                if Settings.shared.projectOrder == .recent { await self.findLastChange(fresh) }
             } catch {
                 self.errorMessage = error.localizedDescription
             }
@@ -641,6 +734,14 @@ final class Project: Identifiable {
                 self.scheduleRefresh()
             }
         }
+    }
+
+    private func findLastChange(_ status: RepoStatus) async {
+        if let oid = status.headOID, headTime?.oid != oid { headTime = (oid, await Git.headTime(in: url)) }
+        let written = await HostFiles.lastModified(status.changes.map(\.path), in: url)
+        // A clock that is ahead, or a file dated in the future, does not keep a project first for good.
+        let times = [status.headOID == nil ? nil : headTime?.time, written].compactMap { $0 }
+        lastChange = times.max().map { min($0, Date().timeIntervalSince1970) }
     }
 
     // MARK: Requests

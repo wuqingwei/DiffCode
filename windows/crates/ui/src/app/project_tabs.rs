@@ -1,12 +1,13 @@
-//! The projects as tabs along the top of the window (#64), the other way to show them than the sidebar's list: one
-//! tab for each project or group at the top level, in the list's order. What is under it (repositories inside it,
-//! linked work trees, a group's repositories) shows at the top of the sidebar. Both ways keep the same list: its
-//! order, its groups and what is set aside as less used.
+//! The projects as tabs along the top of the window (#64), or as pictures at its left edge (#148), the other ways to
+//! show them than the sidebar's list: one for each project or group at the top level, in the list's order. What is
+//! under it (repositories inside it, linked work trees, a group's repositories) shows at the top of the sidebar. All
+//! keep the same list: its order, its groups and what is set aside as less used.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::project::ProjectId;
+use super::settings::ProjectPlace;
 use super::{project_tree, App};
 use crate::core::lang::l;
 use crate::core::lf;
@@ -35,6 +36,29 @@ pub struct Tab {
     pub aside: bool,
 }
 
+/// The two letters that stand for a project where its name does not show (#148): the first of its first two words
+/// ("web-shop", "webShop" → WS), or of one word its first two (BI for "billing").
+pub fn initials(name: &str) -> String {
+    let Some(first) = name.chars().next() else { return "?".into() };
+    let mut words: Vec<String> = Vec::new();
+    let mut last = ' ';
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            if !last.is_alphanumeric() || (last.is_lowercase() && c.is_uppercase()) {
+                words.push(String::new());
+            }
+            words.last_mut().expect("a word began").push(c);
+        }
+        last = c;
+    }
+    let letters: String = match words.as_slice() {
+        [] => return first.to_string(),
+        [word] => word.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+    };
+    letters.to_uppercase()
+}
+
 /// What a tab goes back to when clicked: the project last on screen in it, or a group's changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabPick {
@@ -58,6 +82,8 @@ pub struct TabsState {
     pub drag: Option<TabDrag>,
     /// Every project, searched, dropped down from the button at the row's end: the button's place while open.
     pub list: Option<Rect>,
+    /// The list was asked for by its command (#155): its button opens it when next drawn.
+    pub opens_list: bool,
     pub last: HashMap<String, TabPick>,
     /// The tab last brought into sight: another one coming active scrolls the row to it.
     pub revealed: Option<String>,
@@ -66,15 +92,26 @@ pub struct TabsState {
 impl App {
     /// Whether the projects show as tabs: as set, in the main window (a window of one folder keeps its list).
     pub fn uses_tabs(&self) -> bool {
-        self.settings.project_tabs && self.single.is_none()
+        self.settings.project_place == ProjectPlace::Tabs && self.is_main_window()
     }
 
-    pub fn set_project_tabs(&mut self, on: bool) {
-        if self.settings.project_tabs == on {
+    /// Whether the projects show as pictures at the left edge (#148).
+    pub fn uses_rail(&self) -> bool {
+        self.settings.project_place == ProjectPlace::Rail && self.is_main_window()
+    }
+
+    /// Whether the projects are picked outside the sidebar, which then holds only what is in the one on screen.
+    pub fn has_project_tabs(&self) -> bool {
+        self.uses_tabs() || self.uses_rail()
+    }
+
+    pub fn set_project_place(&mut self, place: ProjectPlace) {
+        if self.settings.project_place == place {
             return;
         }
-        self.settings.project_tabs = on;
+        self.settings.project_place = place;
         self.settings.save();
+        self.tabs.scroll = 0.0;
         self.tabs.list = None;
         self.tabs.drag = None;
         self.tabs.revealed = None;
@@ -268,6 +305,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_letters_stand_for_a_project_without_its_name() {
+        for (name, letters) in [
+            ("web-shop", "WS"), ("webShop", "WS"), ("Web Shop 2", "WS"), ("billing", "BI"), ("API", "AP"), ("HTTPServer", "HT"), ("x", "X"),
+            (".github", "GI"), ("商城后台", "商城"), ("v2_api", "VA"), ("---", "-"), ("", "?"),
+        ] {
+            assert_eq!(initials(name), letters, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_old_tabs_setting_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.ini");
+        assert_eq!(crate::app::settings::Settings::load(&file).project_place, ProjectPlace::List);
+        std::fs::write(&file, "projectTabs=true\n").unwrap();
+        let mut settings = crate::app::settings::Settings::load(&file);
+        assert_eq!(settings.project_place, ProjectPlace::Tabs, "as set before there was a third way");
+        settings.project_place = ProjectPlace::Rail;
+        settings.save();
+        assert_eq!(crate::app::settings::Settings::load(&file).project_place, ProjectPlace::Rail);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("projectTabs=false"));
+    }
     use crate::app::project::Project;
     use crate::app::settings::Settings;
 

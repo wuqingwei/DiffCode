@@ -317,6 +317,41 @@ enum SSH {
         "\"\(path)\" -s"
     }
 
+    /// Where Git for Windows puts its Git Bash, unless told otherwise.
+    private static let usualGitBash = "C:\\Program Files\\Git\\bin\\bash.exe"
+
+    /// What ssh is told to run for a terminal in a folder there: the login shell of that computer, in that folder.
+    ///
+    /// On a computer that runs Windows (#168) that is its Git Bash, which everything else there goes through too. An
+    /// earlier connection says so, and where it is; before the first one (a terminal put back at launch) the folder's
+    /// drive says so, and the Git Bash is looked for in the usual place. Without one there, it is the command prompt.
+    ///
+    /// The line for `cmd.exe` has to survive a terminal. Windows starts a command in one through `conhost.exe`, which
+    /// takes the line apart into words as a C program would, and puts it together again: quotes stay only around a word
+    /// that has a space in it, and then around all of it. So every word here has its quotes around the whole, or none at
+    /// all, and a bracket is a word of its own. No `%ProgramFiles%` either: it has no space, what it stands for has.
+    static func terminalCommand(in path: String, on target: SSHTarget) -> String {
+        let bash: String
+        switch SSHShell.known(target) {
+        case .windows(let found): bash = cmdWord(found)
+        case nil where isDrivePath(path): bash = cmdWord(usualGitBash)
+        default: return "cd -- \(quote(path)) 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l"
+        }
+        // A login bash of MSYS2's goes home unless told to stay in the folder it starts in; Git for Windows' stays.
+        return "set CHERE_INVOKING=1& cd /d \(cmdWord(path)) & if exist \(bash) ( \(bash) --login -i ) else cmd"
+    }
+
+    /// A Windows path as one word for `cmd.exe`, as `terminalCommand` needs it: in quotes when it has a space, else with
+    /// a `^` before each character that means something there.
+    private static func cmdWord(_ path: String) -> String {
+        let path = path.replacingOccurrences(of: "/", with: "\\")
+        if path.contains(" ") { return "\"\(path)\"" }
+        return path.reduce(into: "") { word, c in
+            if "&()^".contains(c) { word.append("^") }
+            word.append(c)
+        }
+    }
+
     /// The repositories in a plain folder there, `maxDepth` levels down, as `Git.nestedRepositories` finds them on
     /// this Mac: one `find` there rather than a round trip per folder, skipping folders whose name starts with `.`.
     static func nestedRepositories(in folder: URL, maxDepth: Int = 3) async -> [URL] {
@@ -399,6 +434,26 @@ enum SSH {
             if !isInside { found.insert(folder) }
         }
         return found.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { URL.ssh(target, path: base + "/" + $0) }
+    }
+
+    /// The folder of the work tree at `folder` as git there names it, and what `git worktree list --porcelain` says of
+    /// its repository (#166). A work tree whose folder is gone is marked `prunable` here: git before 2.31 does not say
+    /// so, and the disk cannot be looked at from this Mac. Nil when it could not be asked.
+    static func worktrees(in folder: URL) async -> (root: String, list: String)? {
+        guard let target = folder.sshTarget else { return nil }
+        let script = "cd -- \(quote(folder.remotePath)) || exit 1\n" + #"""
+            git rev-parse --show-toplevel || exit 1
+            git worktree list --porcelain | while IFS= read -r l; do
+              printf '%s\n' "$l"
+              case $l in "worktree "*) [ -e "${l#worktree }/.git" ] || echo prunable;; esac
+            done
+            exit 0
+            """#
+        guard let reply = try? await run(script, on: target), reply.status == 0 else { return nil }
+        let said = String(decoding: reply.output, as: UTF8.self)
+        guard let end = said.firstIndex(of: "\n") else { return nil }
+        let root = String(said[..<end])
+        return isAbsolutePath(root) ? (root, String(said[said.index(after: end)...])) : nil
     }
 
     /// `-F file` when `DIF_SSH_CONFIG` names an ssh configuration to use in place of `~/.ssh/config` (tests against a
@@ -529,13 +584,13 @@ enum SSH {
 enum SSHShell: Hashable, Sendable {
     /// `exec /bin/sh`: every Unix computer, and what is tried first everywhere.
     case posix
-    /// Windows: the command that starts its Git Bash (see `SSH.windowsShell`).
+    /// Windows: where its Git Bash is (see `SSH.windowsShell`).
     case windows(String)
 
     var command: String {
         switch self {
         case .posix: return "exec /bin/sh"
-        case .windows(let command): return command
+        case .windows(let bash): return SSH.windowsShell(bash)
         }
     }
 
@@ -543,7 +598,10 @@ enum SSHShell: Hashable, Sendable {
     nonisolated(unsafe) private static var found: [SSHTarget: SSHShell] = [:]
 
     /// The shell an earlier connection found; a computer not tried yet is taken for a Unix one, as almost all are.
-    static func of(_ target: SSHTarget) -> SSHShell { lock.withLock { found[target] } ?? .posix }
+    static func of(_ target: SSHTarget) -> SSHShell { known(target) ?? .posix }
+
+    /// What an earlier connection found; nil before the first one.
+    static func known(_ target: SSHTarget) -> SSHShell? { lock.withLock { found[target] } }
 
     static func remember(_ shell: SSHShell, for target: SSHTarget) { lock.withLock { found[target] = shell } }
 }
@@ -584,6 +642,8 @@ final class SSHSession: @unchecked Sendable {
         let first = SSHSession(target: target, shell: shell)
         do {
             try first.connect()
+            // Known from now on, for a terminal there: also a Windows computer whose sshd starts a bash by itself.
+            SSHShell.remember(shell, for: target)
             return first
         } catch let error as SSHError where error.kind == .remote && shell == .posix {
             guard let said = SSH.ask(SSH.askWindows, on: target), let bash = SSH.gitBash(inAnswer: said) else { throw error }
@@ -592,7 +652,7 @@ final class SSHSession: @unchecked Sendable {
                                detail: L("This computer runs Windows, but no Git Bash was found there. Install Git for Windows first.",
                                          "这台电脑是 Windows，但没有找到 Git Bash，请先安装 Git for Windows。"))
             }
-            let windows = SSHShell.windows(SSH.windowsShell(bash))
+            let windows = SSHShell.windows(bash)
             let second = SSHSession(target: target, shell: windows)
             try second.connect()
             SSHShell.remember(windows, for: target)
@@ -660,7 +720,7 @@ final class SSHSession: @unchecked Sendable {
             writer = nil
             let deadline = Date().addingTimeInterval(3)
             while process.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-            close()
+            close(patience: 0)
             process.waitUntilExit()
             // Its last words come a moment after the pipe closes.
             Thread.sleep(forTimeInterval: 0.05)
@@ -701,11 +761,22 @@ final class SSHSession: @unchecked Sendable {
         }
     }
 
-    func close() {
+    /// Ends the connection: the shell there is told to end and takes its folder away, and ssh ends with it. ssh is ended
+    /// from here only after `patience` seconds, as on a network that is gone: at once, it could end the shell before the
+    /// folder is gone.
+    func close(patience: TimeInterval = 3) {
         guard isAlive else { return }
         isAlive = false
+        try? send(SSH.pad + "exit\n")
         try? writer?.close()
-        if process.isRunning { process.terminate() }
+        let process = self.process
+        guard patience > 0 else {
+            if process.isRunning { process.terminate() }
+            return
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + patience) {
+            if process.isRunning { process.terminate() }
+        }
     }
 
     private func send(_ text: String) throws {

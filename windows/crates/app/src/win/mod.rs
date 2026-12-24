@@ -6,6 +6,7 @@
 //! resize edge and the maximize button (for the Windows 11 snap layouts) back from what the last frame drew.
 
 mod ai;
+mod notify;
 mod print;
 mod render;
 mod update;
@@ -66,6 +67,8 @@ const WM_WAKE: u32 = WM_APP + 1;
 /// From the common controls headers; the same value everywhere.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_REPAINT: usize = 1;
+/// Stands in for the WM_PAINT a wake asked for, should none come.
+const TIMER_WAKE: usize = 2;
 
 /// Holds this DiffCode's locks while it runs: its window's, and the one every DiffCode holds.
 pub struct Instance(Vec<HANDLE>);
@@ -127,6 +130,13 @@ pub fn single_window(key: u64, relaunch: bool) -> Option<Instance> {
     }
 }
 
+/// A window that compares two texts (#135) or two folders (#146): it needs no lock of its own, only the one the
+/// installer looks for, and is not taken for the main window.
+pub fn comparison_window() -> Instance {
+    WINDOW_KEY.store(u64::MAX, Ordering::Relaxed);
+    Instance(Vec::new()).running()
+}
+
 /// The named lock, taken at once or within a few seconds of a restarting copy closing; `Err` when another copy
 /// holds it, `None` when it cannot be made at all.
 fn take_lock(name: &HSTRING, relaunch: bool) -> Option<Result<Instance, ()>> {
@@ -142,7 +152,7 @@ fn take_lock(name: &HSTRING, relaunch: bool) -> Option<Result<Instance, ()>> {
     }
 }
 
-/// The key of this process's window of one folder's repositories; 0 for the main window.
+/// The key of this process's window of one folder's repositories; 0 for the main window, all ones for two texts.
 static WINDOW_KEY: AtomicU64 = AtomicU64::new(0);
 /// The window property holding that key, so that another copy can find the window.
 const KEY_PROPERTY: PCWSTR = w!("DiffCodeRepository");
@@ -413,6 +423,14 @@ impl Window {
             self.st.observe(e);
         }
         self.st.held = modifiers();
+        // The frame takes in all there is so far; what comes from here on wakes the window anew.
+        if let Some(p) = &self.platform {
+            if p.wake.swap(false, Ordering::SeqCst) {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_WAKE);
+                }
+            }
+        }
         let pixels = self.client_pixels();
         let scale = self.scale();
         let size = Size::new(pixels.0 as f32 / scale, pixels.1 as f32 / scale);
@@ -484,9 +502,12 @@ impl Window {
             // Input methods: only while a text field has the caret, with their windows by it.
             if self.st.ime_reset || self.st.focus != self.focus {
                 self.focus = self.st.focus;
+                // Not when the composition goes on in the field that took the keyboard (#132).
                 let himc = ImmGetContext(self.hwnd);
                 if !himc.is_invalid() {
-                    let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    if self.st.ime_reset || !self.st.ime_hand_over {
+                        let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    }
                     let _ = ImmReleaseContext(self.hwnd, himc);
                 }
             }
@@ -1147,6 +1168,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 wake: waker_flag,
                 pending_drag: None,
                 pending_command: None,
+                notes: notify::Notes::new(hwnd),
             });
             (*w).painter = Some(DxPainter::new((*w).backend.clone(), hwnd));
             set_dark_title_bar(hwnd, (*w).dark);
@@ -1161,6 +1183,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return match msg {
                 WM_PAINT => {
                     let _ = ValidateRect(Some(hwnd), None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    LRESULT(0)
+                }
+                // For the frame after this one: a wake lost here would hold back every later one, up to the next frame.
+                WM_WAKE => {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     LRESULT(0)
                 }
@@ -1222,10 +1249,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 w.frame(None);
                 LRESULT(0)
             }
+            // Posted messages come before the mouse and the keyboard, and WM_PAINT after them. Drawn right here, a
+            // terminal that prints without end has the next wake waiting by the time the frame is done, and what the
+            // user does waits for as long as it prints (#137).
             WM_WAKE => {
-                if let Some(p) = &w.platform {
-                    p.wake.store(false, Ordering::SeqCst);
+                if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                    w.frame(None);
+                } else {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    SetTimer(Some(hwnd), TIMER_WAKE, 200, None);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_WAKE => {
+                let _ = KillTimer(Some(hwnd), TIMER_WAKE);
                 w.frame(None);
                 LRESULT(0)
             }
@@ -1437,7 +1474,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 LRESULT(0)
             }
+            notify::WM_NOTE => {
+                if let Some(note) = w.platform.as_ref().and_then(|p| p.notes.clicked(lparam)) {
+                    if let Some(p) = w.platform.as_mut() {
+                        p.notes.clear();
+                    }
+                    w.program.note_clicked(&note);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    // Last: the window hears of the keyboard while this runs.
+                    bring_forward(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_SETFOCUS => {
+                if let Some(p) = w.platform.as_mut() {
+                    p.notes.clear();
+                }
                 w.frame(Some(Event::FocusChanged(true)));
                 LRESULT(0)
             }
@@ -1480,6 +1532,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 if let Some(p) = w.painter.as_mut() {
                     p.release();
+                }
+                if let Some(p) = w.platform.as_mut() {
+                    p.notes.clear();
                 }
                 let _ = RevokeDragDrop(hwnd);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1723,6 +1778,8 @@ struct WinPlatform {
     pending_drag: Option<Vec<PathBuf>>,
     /// A caption button's command, carried out once the frame that asked has finished.
     pending_command: Option<WindowCommand>,
+    /// The notifications of finished commands (#134).
+    notes: notify::Notes,
 }
 
 impl WinPlatform {
@@ -1784,6 +1841,18 @@ fn wsl_distros() -> Vec<String> {
     }
     found.sort_by_key(|(is_default, _)| !is_default);
     found.into_iter().map(|(_, name)| name).collect()
+}
+
+/// When the process started, in Windows' own count; None when it has gone or won't say.
+fn process_started(pid: u32) -> Option<u64> {
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let [mut started, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+        let known = GetProcessTimes(process, &mut started, &mut ended, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(process);
+        known.then_some(u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime))
+    }
 }
 
 impl Platform for WinPlatform {
@@ -1908,7 +1977,7 @@ impl Platform for WinPlatform {
             }
             let _ = CloseHandle(snap);
         }
-        diffcode_ui::terminal::foreground_among(&all, shell)
+        diffcode_ui::terminal::foreground_among(&all, shell, &process_started)
     }
 
     fn drag_files(&mut self, paths: Vec<PathBuf>) {
@@ -1972,6 +2041,10 @@ impl Platform for WinPlatform {
         }
     }
 
+    fn notify(&mut self, note: &diffcode_ui::platform::Note) {
+        self.notes.show(note, unsafe { GetDpiForWindow(self.hwnd) }.max(96));
+    }
+
     fn memory_mb(&self) -> f64 {
         unsafe {
             // The private working set, as Task Manager's Memory column shows it, where Windows reports it (newer
@@ -1988,6 +2061,7 @@ impl Platform for WinPlatform {
 
 #[cfg(test)]
 mod tests {
+    use super::process_started;
     use diffcode_ui::app::update::{parse_release, LATEST};
     use diffcode_ui::paint::{Backend, Font};
 
@@ -2005,6 +2079,17 @@ mod tests {
 
     fn png_side(png: &[u8]) -> (u32, u32) {
         (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()))
+    }
+
+    #[test]
+    fn a_process_starts_after_its_parent() {
+        let me = std::process::id();
+        let mut child = std::process::Command::new("cmd.exe").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
+        let (mine, its) = (process_started(me).unwrap(), process_started(child.id()).unwrap());
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(its > mine, "{its} {mine}");
+        assert_eq!(process_started(u32::MAX - 1), None);
     }
 
     #[test]

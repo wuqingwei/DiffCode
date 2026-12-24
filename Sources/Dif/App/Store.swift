@@ -28,6 +28,14 @@ struct RecentFile: Hashable {
 final class AppStore {
     /// The folder this window lists the repositories of; nil for the main window.
     let single: SingleRepository?
+    /// This window compares two texts of the user's own (#135): it has no projects.
+    let comparesTexts: Bool
+    /// This window compares two folders (#146), and has no projects either; nil for every other.
+    let folders: FolderComparisonModel?
+    /// Two texts or two folders beside each other: no projects, no terminals.
+    var isComparisonWindow: Bool { comparesTexts || folders != nil }
+    /// The window with the user's project list, which alone saves it: not one folder's, nor one comparing things.
+    var isMainWindow: Bool { single == nil && !isComparisonWindow }
     let settings = Settings.shared
     let viewer = ViewerModel()
     let quickOpen = QuickOpenModel()
@@ -49,10 +57,37 @@ final class AppStore {
     /// Plain folders the user added (not repositories themselves), by path: the repositories in each are listed
     /// under it as a group (#32).
     var projectGroups: [String] = []
+    /// Repositories taken out of the list that are inside a project or a group still there, by path: a refresh, which
+    /// lists what it finds in it, leaves these out (#121). Adding one again takes it off this list.
+    @ObservationIgnored var removedProjects: Set<String> = []
     /// The top-level projects and groups set aside below the divider as less used (#64), by path, in the order they
     /// were put there; and whether they are folded away under it.
     var setAsideProjects: [String] = []
+    /// When each project last changed, by its key, as the list goes by it when it is ordered so (#142): taken now and then
+    /// from the projects themselves (`takeProjectChanges`).
+    var projectChanges: [String: TimeInterval] = [:]
+    @ObservationIgnored var reorderTask: Task<Void, Never>?
+    @ObservationIgnored var reorderEnd = Date.distantPast
     var setAsideFolded = false
+    /// What the projects are searched for; nil while there is no search field. In the store, so that typing in the list
+    /// opens it (#132).
+    var projectSearch: String? {
+        didSet {
+            // Every new search starts with everything open: what was found must be in sight.
+            if projectSearch?.trimmingCharacters(in: .whitespaces) != oldValue?.trimmingCharacters(in: .whitespaces) {
+                searchCollapsed = []
+            }
+        }
+    }
+    /// What was folded during the search (#132), by path: it goes with the search, the list's own folding stays.
+    var searchCollapsed: Set<String> = []
+    /// Bumped to give the search field the keyboard; `projectSearchKey`, a key pressed in the list, for it to type.
+    var projectSearchFocusToken = 0
+    @ObservationIgnored var projectSearchKey: NSEvent?
+    /// The search was opened by typing in the list, so Escape takes the keyboard back there.
+    @ObservationIgnored var projectSearchFromList = false
+    /// The list of every project is open, at the end of the tabs or under the pictures.
+    var allProjectsShown = false
     /// The work tree that was selected when DiffCode last quit, until git lists it again.
     @ObservationIgnored private var awaitedSelection: String?
     var selectedProjectID: UUID? {
@@ -62,6 +97,10 @@ final class AppStore {
             terminals.projectChanged()
             // A project outside the group on screen was picked (a search, Quick Open): the group's list gives way.
             if let folder = selectedGroup, let project = currentProject, !isInGroup(project, folder) { selectedGroup = nil }
+            // The one on screen is looked at more often. Not before what changed the selection has refreshed it itself.
+            if currentProject?.isRemote == true { DispatchQueue.main.async { [weak self] in self?.pollRepositories() } }
+            // The docked graph (#165) is the project's on screen.
+            if graphVisible { syncDockedGraph() }
         }
     }
     /// The group whose repositories' changes the list column shows together (#32); the current project is then the
@@ -85,6 +124,8 @@ final class AppStore {
     var listVisible = Settings.shared.listVisible { didSet { rememberParts() } }
     /// The viewer may be hidden too, leaving its room to the others.
     var viewerVisible = Settings.shared.viewerVisible { didSet { rememberParts() } }
+    /// The Git graph docked over the list and the viewer (#165).
+    var graphVisible = Settings.shared.graphVisible { didSet { rememberParts() } }
     var toast: String?
     /// A button shown with the toast ("Undo"); the toast stays up longer while it has one.
     var toastAction: ToastAction?
@@ -94,6 +135,8 @@ final class AppStore {
     var logFilesFocusToken = 0
     /// Counts in a range of its own: the tree and the list are on screen together and must not answer each other's requests.
     var treeFocusToken = 1_000_000
+    /// The projects' list (#132), in a range of its own too.
+    var projectsFocusToken = 2_000_000
     var isFullScreen = false
     /// The App Store edition found no git it may run (the developer tools are not installed).
     var gitMissing = false
@@ -107,8 +150,8 @@ final class AppStore {
     var gitGraphAnchor: CGPoint?
     /// Bumped to put the keyboard in the commit message.
     var commitFocusToken = 0
-    /// The AI writing a commit message (#35), while it runs.
-    var messageGeneration: MessageGeneration?
+    /// The AI writing commit messages (#35), by the box each is for, while it runs: one for every box that asked (#161).
+    var messageGenerations: [MessageGeneration.Target: MessageGeneration] = [:]
     /// Where the AI service's key is kept (#123).
     @ObservationIgnored var aiKeys: any AIKeyStore = KeychainKeys.standard
     @ObservationIgnored var commitFocusRequestedAt: CFTimeInterval = 0
@@ -123,20 +166,27 @@ final class AppStore {
     @ObservationIgnored weak var window: NSWindow?
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var memoryTimer: Timer?
+    /// When the next look at a repository on another computer is due (`pollRepositories`).
+    @ObservationIgnored var pollTimer: Timer?
+    /// A test's window works as one in front of the user, though others cover it.
+    @ObservationIgnored var countsAsInFront = false
     /// Fetches every project's remotes now and then while the window shows (#51).
     @ObservationIgnored private(set) lazy var autoFetcher = AutoFetcher(store: self)
     @ObservationIgnored private weak var responderBeforePopup: NSResponder?
     /// What showed before one part was shown alone (⇧⌘F12, ⌥-click on a switch), to put back.
     @ObservationIgnored var panelsBeforeMaximize: Set<WindowLayout.Region>?
 
-    init(single: SingleRepository? = nil) {
+    init(single: SingleRepository? = nil, comparesTexts: Bool = false, comparesFolders: Bool = false) {
         self.single = single
+        self.comparesTexts = comparesTexts
+        folders = comparesFolders ? FolderComparisonModel() : nil
         Git.proxy = settings.networkProxy
         viewer.settings = settings
         viewer.onExit = { [weak self] in
             guard let self else { return }
             // Escape returns to wherever the file was picked: the tree, the commit's file list in Log, else the changes list.
-            if self.currentProject?.browsedPath != nil, self.sidebarVisible {
+            let inTree = self.currentProject.map { $0.browsedPath != nil || self.showsFilesTab($0) } == true
+            if inTree, self.treeShows {
                 self.focusTree()
             } else if self.currentProject?.tab == .log, self.listVisible {
                 self.logFilesFocusToken += 1
@@ -176,6 +226,7 @@ final class AppStore {
         finder.store = self
         terminals.store = self
         gitGraph.store = self
+        if comparesTexts { setUpTextComparison() }
     }
 
     var currentProject: Project? {
@@ -189,6 +240,9 @@ final class AppStore {
 
     func bootstrap() {
         gitMissing = !Git.isAvailable
+        // Two texts (#135): no projects, no terminals, nothing to fetch.
+        guard !comparesTexts else { return viewer.compareTexts() }
+        guard folders == nil else { return }
         if let single {
             bootstrapSingle(single)
         } else {
@@ -216,6 +270,7 @@ final class AppStore {
         }
         selectedProjectID = projects.first?.id
         projects.forEach { $0.refresh() }
+        reorderProjects(within: 5)
         syncViewer()
         for project in projects {
             Task { @MainActor in
@@ -248,8 +303,10 @@ final class AppStore {
         }
         collapsedProjects = Set(defaults.stringArray(forKey: "collapsedProjects") ?? [])
         projectGroups = defaults.stringArray(forKey: "projectGroups") ?? []
+        removedProjects = Set(defaults.stringArray(forKey: "removedProjects") ?? [])
         setAsideProjects = defaults.stringArray(forKey: "setAsideProjects") ?? []
         setAsideFolded = defaults.bool(forKey: "setAsideFolded")
+        projectChanges = defaults.dictionary(forKey: "projectChanges") as? [String: TimeInterval] ?? [:]
         let last = defaults.string(forKey: "selectedProject")
         // A work tree was selected: it is listed once its repository has been asked for its work trees.
         if let last, !projects.contains(where: { $0.key == last }) { awaitedSelection = last }
@@ -258,17 +315,23 @@ final class AppStore {
         let selected = selectedProjectID
         projects.filter { $0.id == selected }.forEach { $0.refresh() }
         projects.filter { $0.id != selected }.forEach { $0.refresh() }
+        reorderProjects(within: 5)
         syncViewer()
     }
 
-    /// The window of one folder is closing: what it typed goes to the files, its terminals end, and nothing of it
-    /// keeps watching or ticking.
+    /// The window of one folder is closing: what it typed goes to the files, its terminals and what the AI was writing
+    /// for it end, and nothing of it keeps watching or ticking.
     func closeDown() {
+        stopComparingFolders()
         _ = viewer.saveEdits()
         terminals.terminateAll()
+        messageGenerations.keys.forEach { stopGeneratingMessage(for: $0) }
         projects.forEach { $0.stopWatching() }
+        pollTimer?.invalidate()
+        pollTimer = nil
         memoryTimer?.invalidate()
         memoryTimer = nil
+        reorderTask?.cancel()
         autoFetcher.stop()
         toastWork?.cancel()
     }
@@ -276,6 +339,7 @@ final class AppStore {
     /// The app came to the front or went to the back, or the window was covered or uncovered. Periodic work runs
     /// only while it can be seen, so an idle DiffCode in the background never wakes up.
     func visibilityChanged() {
+        guard !isComparisonWindow else { return }
         let visible = isWindowVisible
         // The memory readout: live while DiffCode is in front, one last reading when it goes to the back.
         if visible, NSApp.isActive {
@@ -296,6 +360,7 @@ final class AppStore {
         terminals.updatePolling()
         autoFetcher.update()
         if visible { windowBecameVisible() }
+        pollRepositories()
     }
 
     /// Settings' automatic fetch: how often, in minutes; 0 off.
@@ -356,6 +421,7 @@ final class AppStore {
     }
 
     private func install(_ project: Project) {
+        removedProjects.remove(project.key)
         project.onRefreshed = { [weak self] p in self?.projectDidRefresh(p) }
         project.onInclusionChanged = { [weak self, weak project] in
             if let self, let project, project === self.currentProject { self.updateCommitTicks() }
@@ -382,7 +448,7 @@ final class AppStore {
 
     func persistProjects() {
         // A window of one folder's repositories leaves the user's list alone: what is added there is for that window.
-        guard single == nil else { return }
+        guard isMainWindow else { return }
         let defaults = UserDefaults.standard
         // Work trees listed by git are not the user's list: they come back from git.
         defaults.set(projects.filter { !$0.isDerived }.map(\.key), forKey: "projects")
@@ -391,6 +457,9 @@ final class AppStore {
         let paths = projects.map(\.key)
         projectGroups.removeAll { folder in !paths.contains { $0.hasPrefix(folder + "/") } }
         defaults.set(projectGroups, forKey: "projectGroups")
+        // With the folder it was found in gone too, nothing would bring it back.
+        removedProjects = removedProjects.filter { key in (paths + projectGroups).contains { key.hasPrefix($0 + "/") } }
+        defaults.set(removedProjects.sorted(), forKey: "removedProjects")
         // Only what is still listed, so the setting does not grow with every folder ever collapsed.
         defaults.set((paths + projectGroups).filter(collapsedProjects.contains), forKey: "collapsedProjects")
         setAsideProjects.removeAll { !paths.contains($0) && !projectGroups.contains($0) }
@@ -399,7 +468,7 @@ final class AppStore {
     }
 
     var isWindowVisible: Bool {
-        guard let window else { return true }
+        guard let window, !countsAsInFront else { return true }
         return window.occlusionState.contains(.visible) && !NSApp.isHidden
     }
 
@@ -472,11 +541,13 @@ final class AppStore {
                     }
                     if file == nil { file = (url, root) }
                     guard let root else { continue }
+                    // Those in it that were taken out of the list stay out: it is the file that was asked for.
                     roots = await Git.repositories(for: root, depth: self.settings.scanDepth)
+                        .filter { $0.projectKey == root.projectKey || !self.removedProjects.contains($0.projectKey) }
                 }
                 // A plain folder stays in the list as the group of its repositories (#32), in the main window: a
                 // window of one folder is that group already.
-                if !roots.isEmpty, isDirectory.boolValue, self.single == nil,
+                if !roots.isEmpty, isDirectory.boolValue, self.isMainWindow,
                    await Git.chosenRepository(for: directory, depth: self.settings.scanDepth) == nil {
                     let folder = directory.standardizedFileURL.path
                     if !self.projectGroups.contains(folder) { self.projectGroups.append(folder) }
@@ -506,8 +577,9 @@ final class AppStore {
                     landed = landed ?? project
                 }
             }
-            // A work tree just added goes under its repository now, not at that one's next look.
-            for project in self.projects where project.worktreeOf == nil { self.syncWorktrees(of: project, force: true) }
+            // A work tree just added goes under its repository now, not at that one's next look. All are on this Mac: no
+            // other computer is asked.
+            for project in self.projects where project.worktreeOf == nil && !project.isRemote { self.syncWorktrees(of: project, force: true) }
             if let file, self.openDropped(file.url, in: file.root) {
                 // The file dropped is on screen, in its repository or on its own.
             } else if let landed {
@@ -582,7 +654,7 @@ final class AppStore {
         var added = 0
         for root in found {
             let path = root.projectKey
-            guard !projects.contains(where: { $0.key == path }) else { continue }
+            guard !projects.contains(where: { $0.key == path }), !removedProjects.contains(path) else { continue }
             let inner = Project(url: root)
             install(inner)
             // Below the project and the repositories of its already listed.
@@ -594,6 +666,11 @@ final class AppStore {
             added += 1
         }
         return added
+    }
+
+    /// The folder was asked for: what is in it is listed again, taken out before or not.
+    func listAgain(inside folder: String) {
+        removedProjects = removedProjects.filter { !$0.hasPrefix(folder + "/") }
     }
 
     /// Says that a folder holds no repository: git's reason, when it has one.
@@ -634,12 +711,14 @@ final class AppStore {
             if worktree.isDerived { remove(worktree) }
         }
         terminals.removeAll(for: project)
+        stopGeneratingMessage(for: .project(project.id))
         project.stopWatching()
+        if !project.isDerived { removedProjects.insert(project.key) }
         projects.removeAll { $0.id == project.id }
         // Its name in DiffCode goes with it (#127); a window of one folder's repositories leaves the user's names alone.
-        if single == nil { forgetDisplayName(of: project) }
+        if isMainWindow { forgetDisplayName(of: project) }
         // The main window's list decides what folders stay open to the sandbox; another window's leaves them.
-        if single == nil, !project.isRemote { FolderAccess.shared.release(project.url.path, keepingFor: projects.map(\.url.path)) }
+        if isMainWindow, !project.isRemote { FolderAccess.shared.release(project.url.path, keepingFor: projects.map(\.url.path)) }
         if selectedProjectID == project.id {
             // A work tree that went: back to its repository.
             let owner = project.worktreeOf.flatMap { id in projects.first { $0.id == id } }
@@ -660,7 +739,7 @@ final class AppStore {
     /// The sidebar's rows: a repository inside another one listed sits under it, a work tree under its repository.
     var projectRows: [ProjectTree.Row] {
         let owners = projects.map { project in project.worktreeOf.flatMap { id in projects.firstIndex { $0.id == id } } }
-        return ProjectTree.rows(paths: projects.map(\.key), owners: owners, collapsed: collapsedProjects)
+        return ProjectTree.rows(paths: projects.map(\.key), owners: owners, collapsed: collapsedProjects, order: projectReadingOrder)
     }
 
     /// The sidebar's lines: the rows, with the groups of plain folders among them.
@@ -690,14 +769,18 @@ final class AppStore {
     }
 
     /// The sidebar's rows while searching: the projects `found`, and those above them.
-    func projectRows(matching found: Set<Int>) -> [ProjectTree.Row] {
+    func projectRows(matching found: Set<Int>, collapsed: Set<String> = []) -> [ProjectTree.Row] {
         let owners = projects.map { project in project.worktreeOf.flatMap { id in projects.firstIndex { $0.id == id } } }
-        return ProjectTree.rows(paths: projects.map(\.key), owners: owners) { found.contains($0) }
+        return ProjectTree.rows(paths: projects.map(\.key), owners: owners, matching: { found.contains($0) }, collapsed: collapsed,
+                                order: projectReadingOrder)
     }
 
-    /// The sidebar's lines while searching: the projects `found`, those above them, and their groups.
-    func projectLines(matching found: Set<Int>) -> [ProjectTree.Line] {
-        ProjectTree.lines(rows: projectRows(matching: found), paths: projects.map(\.key), groups: projectGroups)
+    /// The sidebar's lines while searching: the projects `found`, those above them, and their groups; folded as the
+    /// search has folded them (#132), the list's own folding aside.
+    func projectLines(matching found: Set<Int>, collapsed: Set<String>? = nil) -> [ProjectTree.Line] {
+        let collapsed = collapsed ?? searchCollapsed
+        return ProjectTree.lines(rows: projectRows(matching: found, collapsed: collapsed), paths: projects.map(\.key),
+                                 groups: projectGroups, collapsed: collapsed)
     }
 
     // MARK: Groups
@@ -710,6 +793,11 @@ final class AppStore {
     }
 
     func toggleCollapsed(group folder: String) {
+        // During a search, only for the search (#132).
+        if isSearchingProjects {
+            if searchCollapsed.remove(folder) == nil { searchCollapsed.insert(folder) }
+            return
+        }
         if collapsedProjects.remove(folder) == nil { collapsedProjects.insert(folder) }
         updateDormancy()
         persistProjects()
@@ -726,7 +814,7 @@ final class AppStore {
             var added = 0
             for root in found {
                 let path = root.projectKey
-                guard !paths.contains(path), !self.projects.contains(where: { $0.key == path }),
+                guard !paths.contains(path), !self.projects.contains(where: { $0.key == path }), !self.removedProjects.contains(path),
                       root.isSSH || FolderAccess.shared.covers(path) else { continue }
                 let project = Project(url: root)
                 self.install(project)
@@ -742,6 +830,7 @@ final class AppStore {
 
     /// The repositories stay, each on its own in the list; only the group goes.
     func ungroup(_ folder: String) {
+        stopGeneratingMessage(for: .group(folder))
         if selectedGroup == folder { selectedGroup = nil }
         projectGroups.removeAll { $0 == folder }
         collapsedProjects.remove(folder)
@@ -796,12 +885,23 @@ final class AppStore {
     /// The changes in the repositories and work trees folded away under a collapsed project, to count with its own
     /// (a work tree's as they were when it was folded: it is not watched meanwhile).
     func hiddenChanges(under project: Project) -> Int {
-        guard collapsedProjects.contains(project.key), let index = projects.firstIndex(where: { $0.id == project.id }) else { return 0 }
+        guard isProjectCollapsed(project.key), let index = projects.firstIndex(where: { $0.id == project.id }) else { return 0 }
         return ProjectTree.descendants(of: index, parents: projectParents).reduce(0) { $0 + projects[$1].changedFiles.count }
     }
 
     func toggleCollapsed(_ project: Project) {
         let path = project.key
+        // During a search, only for the search (#132); the selection still never goes out of sight.
+        if isSearchingProjects {
+            if searchCollapsed.remove(path) == nil {
+                searchCollapsed.insert(path)
+                if let index = projects.firstIndex(where: { $0.id == project.id }), let current = currentProject,
+                   ProjectTree.descendants(of: index, parents: projectParents).contains(where: { projects[$0].id == current.id }) {
+                    select(project)
+                }
+            }
+            return
+        }
         if collapsedProjects.remove(path) == nil {
             collapsedProjects.insert(path)
             // The selection would vanish with the rows: it moves to the project folded.
@@ -836,52 +936,70 @@ final class AppStore {
         }
     }
 
-    /// Looks at the repository's work trees again when the folder git keeps them in has changed (or `force`), and
-    /// lists them under it: new ones appear, removed ones go. Nothing is created, removed or switched in git.
+    /// Looks at the repository's work trees again when what git keeps of them has changed (or `force`), and lists them
+    /// under it: new ones appear, removed ones go. Nothing is created, removed or switched in git.
     func syncWorktrees(of main: Project, force: Bool = false) {
-        // Linked work trees of a repository on another computer (#13) are not looked for: that would cost a round trip
-        // on every refresh.
-        guard !main.needsAccess, !main.isRemote, main.worktreeOf == nil, let gitDirectory = main.gitDirectory else { return }
-        // Work trees whose folder was deleted without telling git: the folder is the truth.
-        for worktree in projects where worktree.isDerived && worktree.worktreeOf == main.id
-            && !FileManager.default.fileExists(atPath: worktree.url.path) {
-            remove(worktree)
+        guard !main.needsAccess, main.worktreeOf == nil, let gitDirectory = main.gitDirectory else { return }
+        let seen = main.worktreesStamp
+        let stamp: WorktreesStamp
+        if main.isRemote {
+            // On another computer (#166) the look at its status found them, their folders too.
+            guard let found = main.status.worktrees else { return }
+            stamp = .listed(found)
+        } else {
+            // Work trees whose folder was deleted without telling git: the folder is the truth.
+            for worktree in projects where worktree.isDerived && worktree.worktreeOf == main.id
+                && !FileManager.default.fileExists(atPath: worktree.url.path) {
+                remove(worktree)
+            }
+            let folder = gitDirectory.appendingPathComponent("worktrees")
+            stamp = .folder((try? FileManager.default.attributesOfItem(atPath: folder.path))?[.modificationDate] as? Date)
         }
-        let folder = gitDirectory.appendingPathComponent("worktrees")
-        let stamp = (try? FileManager.default.attributesOfItem(atPath: folder.path))?[.modificationDate] as? Date
-        if !force, let seen = main.worktreesStamp, seen == stamp { return }
-        // Never had any, and has none: nothing to ask git.
-        if stamp == nil, !projects.contains(where: { $0.worktreeOf == main.id }) {
-            main.worktreesStamp = .some(nil)
-            return
-        }
-        main.worktreesStamp = .some(stamp)
+        if !force, seen == stamp { return }
+        main.worktreesStamp = stamp
+        // Never had any, and has none: nothing to ask git. A linked one added there on its own (git keeps it in its
+        // repository's `worktrees`) is asked for once: that repository may be listed.
+        let linked = main.isRemote && seen == nil && gitDirectory.deletingLastPathComponent().lastPathComponent == "worktrees"
+        if stamp.isNone, !linked, !projects.contains(where: { $0.worktreeOf == main.id }) { return }
         Task { @MainActor in
             let list = await Git.worktrees(in: main.url)
-            func real(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
-            // Only the main work tree lists the others: opened alone, a linked one stays alone.
-            guard self.projects.contains(where: { $0.id == main.id }), let first = list.first,
-                  real(first.path) == real(main.url.path) else { return }
-            let wanted = list.dropFirst().filter { !$0.isBare && !$0.isPrunable && FileManager.default.fileExists(atPath: $0.path) }
-            let wantedPaths = Set(wanted.map { real($0.path) })
-            for worktree in self.projects where worktree.worktreeOf == main.id && !wantedPaths.contains(real(worktree.url.path)) {
+            guard self.projects.contains(where: { $0.id == main.id }) else { return }
+            guard let first = list.first else {
+                // The connection dropped: asked again after the next look.
+                if main.isRemote { main.worktreesStamp = nil }
+                return
+            }
+            func url(_ entry: Git.Worktree) -> URL { main.url.sibling(atPath: entry.path) }
+            // Only the main work tree lists the others: opened alone, a linked one stays alone, or goes under its
+            // repository when that is listed.
+            guard Git.sameFolder(url(first), main.url) else {
+                if main.isRemote, let owner = self.projects.first(where: { $0.worktreeOf == nil && Git.sameFolder($0.url, url(first)) }) {
+                    main.worktreeOf = owner.id
+                }
+                return
+            }
+            let wanted = list.dropFirst()
+                .filter { !$0.isBare && !$0.isPrunable && (main.isRemote || FileManager.default.fileExists(atPath: $0.path)) }.map(url)
+            let wantedKeys = Set(wanted.map(Git.folderKey))
+            for worktree in self.projects where worktree.worktreeOf == main.id && !wantedKeys.contains(Git.folderKey(worktree.url)) {
                 worktree.worktreeOf = nil
                 if worktree.isDerived { self.remove(worktree) }
             }
-            for entry in wanted {
-                if let existing = self.projects.first(where: { real($0.url.path) == real(entry.path) }) {
+            let listed = Dictionary(self.projects.map { (Git.folderKey($0.url), $0) }, uniquingKeysWith: { first, _ in first })
+            for folder in wanted {
+                if let existing = listed[Git.folderKey(folder)] {
                     // One the user added: shown under its repository, and still theirs.
                     if existing.id != main.id { existing.worktreeOf = main.id }
                     continue
                 }
-                guard FolderAccess.shared.covers(entry.path) else { continue }
-                let worktree = Project(url: URL(fileURLWithPath: entry.path))
+                guard main.isRemote || FolderAccess.shared.covers(folder.path) else { continue }
+                let worktree = Project(url: folder)
                 worktree.worktreeOf = main.id
                 worktree.isDerived = true
                 self.install(worktree)
                 // Its status once, so that a folded repository counts its changes; then asleep unless in sight.
                 worktree.refresh()
-                if let awaited = self.awaitedSelection, real(awaited) == real(entry.path) {
+                if let awaited = self.awaitedSelection, Git.sameFolder(URL(projectKey: awaited), folder) {
                     self.awaitedSelection = nil
                     self.select(worktree)
                 }
@@ -916,6 +1034,8 @@ final class AppStore {
     }
 
     func select(_ project: Project) {
+        // Picked while the work tree selected last time was still to be listed (#166): this one stays.
+        awaitedSelection = nil
         // Chosen from elsewhere (Quick Open, a new repository found): it must be in sight.
         if let index = projects.firstIndex(where: { $0.id == project.id }) {
             let ancestors = ProjectTree.ancestors(of: index, parents: projectParents)
@@ -945,11 +1065,13 @@ final class AppStore {
 
     func selectProject(offset: Int) {
         guard !projects.isEmpty else { return }
-        let index = projects.firstIndex { $0.id == selectedProjectID } ?? 0
-        select(projects[(index + offset + projects.count) % projects.count])
+        let listed = projectsAsListed
+        let index = listed.firstIndex { $0.id == selectedProjectID } ?? 0
+        select(listed[(index + offset + listed.count) % listed.count])
     }
 
     func refreshCurrent() {
+        if folders != nil { return compareFolders() }
         if let folder = groupInView {
             refreshGroup(folder)
             return
@@ -965,8 +1087,13 @@ final class AppStore {
 
     private func projectDidRefresh(_ project: Project) {
         syncWorktrees(of: project)
+        if project.isRemote { pollRepositories() }
         guard project.id == selectedProjectID else { return }
-        if sidebarVisible { project.loadTree() }
+        if treeShows { project.loadTree() }
+        if project.graphStale {
+            project.graphStale = false
+            if graphIsOpen, gitGraph.projectID == project.id { gitGraph.refreshIfMoved() }
+        }
         syncViewer()
         moveOnInGroup(from: project)
         // A merge starting or ending, or a file's tick changing with its status, changes what can be picked.
@@ -987,6 +1114,7 @@ final class AppStore {
             viewer.clear()
             return
         }
+        viewer.setMerging(project.status.operation != nil)
         // Closed with the header's × (#87): nothing until a file is picked again, not even the list's first one.
         if project.viewerClosed {
             viewer.clear()
@@ -1163,7 +1291,7 @@ final class AppStore {
 
     /// "Always Select Opened File": the tree follows whatever the viewer shows.
     func follow(_ path: String, in project: Project) {
-        guard settings.followFile, sidebarVisible, project.treeSelectedID != TreeRow.fileID(path) else { return }
+        guard settings.followFile, treeShows, project.treeSelectedID != TreeRow.fileID(path) else { return }
         project.revealInTree(path, flash: false)
     }
 
@@ -1236,7 +1364,8 @@ final class AppStore {
         if !listVisible { listVisible = true }
         // A group's list has no Log: the repository on screen's own is shown.
         if groupInView != nil, tab == .log { selectedGroup = nil }
-        if project.tab != tab {
+        // The viewer follows the list from one tab to another, from the file tree's too (#167).
+        if project.tab != tab || showsFilesTab(project) {
             project.tab = tab
             project.browsedPath = nil
             syncViewer()
@@ -1293,11 +1422,12 @@ final class AppStore {
     }
 
     /// The path of the file Next (1) or Previous (-1) File would show, for a hint before moving; nil at either end.
-    func peekFile(_ delta: Int) -> String? { fileStepTarget(delta)?.path }
+    func peekFile(_ delta: Int) -> String? { folders != nil ? folderStepTarget(delta)?.path : fileStepTarget(delta)?.path }
 
     /// Moves to the next/previous file in the active list. Returns false at either end.
     @discardableResult
     func stepFile(_ delta: Int) -> Bool {
+        if folders != nil { return stepFolderFile(delta) }
         guard let project = currentProject, let target = fileStepTarget(delta) else { return false }
         project.followsList = true
         switch target {
@@ -1346,6 +1476,7 @@ final class AppStore {
     func browse(_ path: String, in project: Project, line: Int?) {
         noteRecent(project, path)
         project.browsedPath = path
+        viewer.setMerging(project.status.operation != nil)
         viewer.setBaseStamp(project.status.headOID)
         let request = worktreeRequest(for: path, in: project)
         if keptTabTakes(request, in: project, line: line) { return }
@@ -1445,30 +1576,31 @@ final class AppStore {
 
     private func rememberParts() {
         guard settings.sidebarVisible != sidebarVisible || settings.listVisible != listVisible
-            || settings.viewerVisible != viewerVisible else { return }
+            || settings.viewerVisible != viewerVisible || settings.graphVisible != graphVisible else { return }
         settings.sidebarVisible = sidebarVisible
         settings.listVisible = listVisible
         settings.viewerVisible = viewerVisible
+        settings.graphVisible = graphVisible
         settings.save()
     }
 
     func toggleSidebar() {
         if sidebarVisible, !canHide(.sidebar) { return NSSound.beep() }
         // Hidden with the keyboard in its file tree, the sidebar hands it on.
-        let treeFocused = sidebarVisible && focusedListName == KeyboardListName.tree
+        let hadFocus = sidebarVisible && keyboardRegion == .sidebar
         panelsBeforeMaximize = nil
         withAnimation(.snappy(duration: 0.2)) { sidebarVisible.toggle() }
-        if treeFocused { focusAfterHiding() }
+        if hadFocus { focusAfterHiding() }
     }
 
     /// The list's switch: shows or hides the list, on whichever tab it is.
     func toggleList() {
         guard currentProject != nil else { return }
         if listVisible, !canHide(.list) { return NSSound.beep() }
-        let listFocused = listVisible && focusedListName.map { $0 != KeyboardListName.tree } == true
+        let hadFocus = listVisible && keyboardRegion == .list
         panelsBeforeMaximize = nil
         withAnimation(.snappy(duration: 0.2)) { listVisible.toggle() }
-        if listFocused { focusAfterHiding() }
+        if hadFocus { focusAfterHiding() }
     }
 
     /// The custom list that has the keyboard, by the name it was given ("tree", "list", …).
@@ -1479,9 +1611,9 @@ final class AppStore {
     /// ⌘0 / ⌘9: show that tool window, or hide the list if it is already showing it.
     func toggleTab(_ tab: ProjectTab) {
         guard let project = currentProject else { return }
-        if listVisible, project.tab == tab {
+        if listVisible, project.tab == tab, !showsFilesTab(project) {
             // As in the IDE: the first press brings the keyboard to the tool window, the next one hides it.
-            if let name = focusedListName, name != KeyboardListName.tree, canHide(.list) {
+            if keyboardRegion == .list, canHide(.list) {
                 withAnimation(.snappy(duration: 0.2)) { listVisible = false }
                 focusAfterHiding()
             } else {
@@ -1493,14 +1625,17 @@ final class AppStore {
         }
     }
 
-    /// ⌘1, the IDE's Project tool window: the file tree in the sidebar. Pressed again with the tree focused, it hides the sidebar.
+    /// ⌘1, the IDE's Project tool window: the file tree. Pressed again with the tree focused, it hides the sidebar, or with
+    /// the tree as a tab (#167) the list.
     func toggleFileTree() {
         guard currentProject != nil else {
             toggleSidebar()
             return
         }
-        if sidebarVisible, focusedListName == KeyboardListName.tree, canHide(.sidebar) {
-            withAnimation(.snappy(duration: 0.2)) { sidebarVisible = false }
+        if treeShows, focusedListName == KeyboardListName.tree, canHide(settings.treeInList ? .list : .sidebar) {
+            withAnimation(.snappy(duration: 0.2)) {
+                if settings.treeInList { listVisible = false } else { sidebarVisible = false }
+            }
             focusAfterHiding()
         } else {
             focusTree()
@@ -1508,7 +1643,7 @@ final class AppStore {
     }
 
     func focusTree() {
-        if !sidebarVisible { withAnimation(.snappy(duration: 0.2)) { sidebarVisible = true } }
+        showTree()
         currentProject?.loadTree()
         treeFocusToken += 1
         KeyCatcher.pending = (treeFocusToken, CACurrentMediaTime())
@@ -1516,6 +1651,8 @@ final class AppStore {
 
     func focusList() {
         if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        // The file tree is what the list shows (#167).
+        if currentProject.map(showsFilesTab) == true { return focusTree() }
         listFocusToken += 1
         KeyCatcher.pending = (listFocusToken, CACurrentMediaTime())
     }
@@ -1536,7 +1673,7 @@ final class AppStore {
             request.onCancel()
         }
         // A question over the Git graph leaves it open beneath (#84); anything else takes its place.
-        if popup == .gitGraph || graphUnderDialog, kind != .gitGraph, kind != .dialog { gitGraph.release() }
+        if popup == .gitGraph || graphUnderDialog, kind != .gitGraph, kind != .dialog, !graphDocked { gitGraph.release() }
         if kind == .dialog {
             if popup == .gitGraph { graphUnderDialog = true }
         } else {
@@ -1550,7 +1687,7 @@ final class AppStore {
         let unanswered = popup == .dialog ? dialog : nil
         let backToGraph = popup == .dialog && graphUnderDialog
         graphUnderDialog = false
-        if popup == .gitGraph { gitGraph.release() }
+        if popup == .gitGraph, !graphDocked { gitGraph.release() }
         dialog = nil
         popup = backToGraph ? .gitGraph : nil
         if backToGraph {
@@ -1567,6 +1704,8 @@ final class AppStore {
     }
 
     func showQuickOpen(_ scope: QuickOpenModel.Scope) {
+        // The window of two texts, or two folders, has commands to find, and no files of a project's.
+        if isComparisonWindow, scope != .actions { return }
         guard currentProject != nil || scope == .actions else {
             presentAddProject()
             return
@@ -1668,6 +1807,8 @@ final class AppStore {
     }
 
     func viewerContextMenu() -> NSMenu? {
+        if comparesTexts { return textContextMenu() }
+        if folders != nil { return folderViewerMenu() }
         guard viewer.request != nil else { return nil }
         // The Annotate column has a menu of its own (#119).
         if let canvas = viewer.container?.canvas, canvas.contextInAnnotations, canvas.annotations != nil {

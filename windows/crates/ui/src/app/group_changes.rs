@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::change_tree::{self, ChangeRow, RowKind};
 use super::dialog::{DialogItem, DialogRequest, DialogStyle};
 use super::edits::{can_delete, can_rollback};
+use super::listing::{FilesByPlace, Listing, ListingKey, ListingPart};
 use super::project::{ProjectId, ProjectTab};
 use super::{ids, project_tree, App, PlatformRequest};
 use crate::canvas::Inclusion;
@@ -148,7 +149,7 @@ impl App {
         let parents = self.project_parents();
         let groups = self.group_keys();
         let target = project_tree::key(folder);
-        project_tree::rows(&keys, &self.project_owners(), &[])
+        project_tree::rows_in(&keys, &self.project_owners(), &[], self.project_reading_order().as_deref())
             .into_iter()
             .filter_map(|r| {
                 let top = project_tree::ancestors(r.index, &parents).last().copied().unwrap_or(r.index);
@@ -180,8 +181,25 @@ impl App {
             .collect()
     }
 
-    pub fn group_rows(&self, folder: &Path) -> Vec<ChangeRow> {
-        rows(&self.group_members(folder), self.settings.flat_list, &self.group_folded, &self.group_filter.text)
+    /// What the group's list is made from.
+    pub fn group_listing_key(&self, folder: &Path) -> ListingKey {
+        let part = |id: ProjectId| {
+            let p = self.project(id)?;
+            Some(ListingPart { project: id, version: p.status.version(), staging: p.staging(), title: self.group_title(id, folder), collapsed: p.collapsed.clone() })
+        };
+        ListingKey {
+            parts: self.group_projects(folder).into_iter().filter_map(part).collect(),
+            flat: self.settings.flat_list,
+            filter: self.group_filter.text.clone(),
+            folded: self.group_folded.clone(),
+            chinese: crate::core::lang::is_chinese(),
+        }
+    }
+
+    pub fn group_listing(&self, folder: &Path, key: &ListingKey) -> Listing {
+        let members = self.group_members(folder);
+        let files = members.iter().map(|m| FilesByPlace::new(m.changes, &key.filter, true)).collect();
+        Listing::new(rows(&members, key.flat, &key.folded, &key.filter), files)
     }
 
     /// A click on a group in the sidebar: the changes of all its repositories in the list column.
@@ -218,7 +236,7 @@ impl App {
     /// (if a file).
     pub fn activate(&mut self, id: ProjectId, row: Option<String>) {
         let Some(p) = self.project_mut(id) else { return };
-        p.tab = ProjectTab::Changes;
+        p.show_tab(ProjectTab::Changes);
         if p.comparison.is_some() {
             p.comparison = None;
             p.compare_changes.clear();
@@ -310,32 +328,16 @@ impl App {
         self.group_files_for(&HashSet::from([row_id.to_string()]), folder)
     }
 
-    /// Every row's tick: a file's own, or whether all, some or none of the files under a header or folder go in.
-    pub fn group_inclusions(&self, rows: &[ChangeRow], folder: &Path) -> Vec<Inclusion> {
-        // What each repository's list shows, worked out once rather than for every header and folder.
-        let shown: HashMap<ProjectId, Vec<FileChange>> =
-            self.group_members(folder).iter().map(|m| (m.id, visible(m.changes, &self.group_filter.text))).collect();
-        rows.iter()
-            .map(|row| {
-                let Some((id, own)) = split(&row.id) else { return Inclusion::Off };
-                let (Some(p), Some(changes)) = (self.project(id), shown.get(&id)) else { return Inclusion::Off };
-                if let Some(file) = row.file() {
-                    return p.inclusion(file);
-                }
-                let files = match own {
-                    Some(own) => change_tree::files_for(&HashSet::from([own.to_string()]), changes),
-                    None => changes.clone(),
-                };
-                let states: Vec<Inclusion> = files.iter().map(|f| p.inclusion(f)).collect();
-                if states.iter().all(|s| *s == Inclusion::Off) {
-                    Inclusion::Off
-                } else if states.iter().all(|s| *s == Inclusion::On) {
-                    Inclusion::On
-                } else {
-                    Inclusion::Mixed
-                }
-            })
-            .collect()
+    /// A row's tick: a file's own, or whether all, some or none of the files under a header or folder go in. `members`
+    /// are the group's repositories, in the order of the listing's files.
+    pub fn group_inclusion(&self, row: &ChangeRow, members: &[ProjectId], listing: &Listing) -> Inclusion {
+        let Some((id, own)) = split(&row.id) else { return Inclusion::Off };
+        let Some(p) = self.project(id) else { return Inclusion::Off };
+        if let Some(file) = row.file() {
+            return p.inclusion(file);
+        }
+        let files = members.iter().position(|m| *m == id).and_then(|i| listing.files.get(i));
+        files.map_or(Inclusion::Off, |files| files.inclusion(own, p.changes(), |c| p.inclusion(c)))
     }
 
     pub fn toggle_group_inclusion(&mut self, parts: Vec<(ProjectId, Vec<FileChange>)>) {
@@ -476,6 +478,22 @@ impl App {
             self.rollback(files, id, true);
             return;
         }
+        self.look_into_submodules(parts, |app, parts, notes| app.ask_to_roll_back_in_group(parts, &notes));
+    }
+
+    fn ask_to_roll_back_in_group(&mut self, parts: Vec<(ProjectId, Vec<FileChange>)>, notes: &[String]) {
+        let mut message = l(
+            "Their local changes will be discarded. Ctrl+Z brings all of them back.",
+            "这些文件的本地修改会被丢弃，可以用 Ctrl+Z 一次全部撤销。",
+        );
+        if parts.iter().any(|(_, files)| files.iter().any(|c| c.is_submodule && c.kind != ChangeKind::Added)) {
+            message.push(' ');
+            message.push_str(&l("Submodules go back to the commits recorded in their repositories.", "子模块会回到所在仓库记录的提交。"));
+        }
+        for note in notes {
+            message.push_str("\n\n");
+            message.push_str(note);
+        }
         let total: usize = parts.iter().map(|(_, f)| f.len()).sum();
         let repos = parts.len();
         let mut request = DialogRequest::new(
@@ -484,10 +502,7 @@ impl App {
             lf!("Roll back {total} files in {repos} repositories?", "回滚 {repos} 个仓库里的 {total} 个文件？"),
             l("Roll Back", "回滚"),
         )
-        .message(l(
-            "Their local changes will be discarded. Ctrl+Z brings all of them back.",
-            "这些文件的本地修改会被丢弃，可以用 Ctrl+Z 一次全部撤销。",
-        ));
+        .message(message);
         request.items = self.repository_items(&parts);
         self.ask(request.confirm(move |app| app.rollback_now(parts)));
     }

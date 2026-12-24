@@ -123,11 +123,12 @@ pub struct Viewer {
     pending_origin: Option<Point>,
     pub land_on_last_hunk: bool,
     detached_from_focus: bool,
-    armed: Option<(i32, Instant)>,
+    pub(super) armed: Option<(i32, Instant)>,
     signature: Option<String>,
     base_stamp: Option<String>,
     /// The base the document on screen was loaded against.
     loaded_stamp: Option<String>,
+    is_merging: bool,
 
     // Editing.
     /// The text on screen has changes that are not in the file yet.
@@ -137,8 +138,11 @@ pub struct Viewer {
     /// Moves on whenever the diff of the text being edited is recomputed.
     pub diff_revision: u64,
     save_at: Option<Instant>,
-    diff_at: Option<Instant>,
-    diff_generation: u64,
+    /// When a file that could not be read is asked for again, and how often that was in vain (#172).
+    unread_at: Option<Instant>,
+    unread_tries: u32,
+    pub(super) diff_at: Option<Instant>,
+    pub(super) diff_generation: u64,
     /// Undo histories of files edited earlier, most recent last, so Ctrl+Z still works after coming back to one.
     histories: Vec<(String, History)>,
     /// Typing that could not be written when its file was left, kept until the file is opened again.
@@ -156,6 +160,8 @@ pub struct Viewer {
     blame_generation: u64,
     /// Width of the last column shown, kept for the next file so its text does not move when its blame arrives.
     annotation_columns: Option<usize>,
+    /// Two texts of the user's own are compared, and no file (#135).
+    pub(super) texts: Option<super::text_comparison::Texts>,
     /// The file on screen was opened on its own, from outside any repository (a file dropped on the window): git has
     /// nothing to tell of it.
     pub loose: bool,
@@ -193,10 +199,13 @@ impl Default for Viewer {
             signature: None,
             base_stamp: None,
             loaded_stamp: None,
+            is_merging: false,
             is_dirty: false,
             read_only_reason: None,
             diff_revision: 0,
             save_at: None,
+            unread_at: None,
+            unread_tries: 0,
             diff_at: None,
             diff_generation: 0,
             histories: Vec::new(),
@@ -204,6 +213,7 @@ impl Default for Viewer {
             remote_writes: HashMap::new(),
             remote_writes_refused: Vec::new(),
             annotating: false,
+            texts: None,
             loose: false,
             is_blaming: false,
             blame_at: None,
@@ -282,6 +292,9 @@ impl Viewer {
         if self.is_loading || !request.is_against_head() || !matches!(doc.content, Content::Text) || doc.is_plain_file || doc.hunks().is_empty() {
             return false;
         }
+        if doc.is_submodule || self.shows_conflicts() {
+            return false;
+        }
         matches!(request.kind, Some(ChangeKind::Modified) | Some(ChangeKind::Renamed))
     }
 
@@ -313,7 +326,11 @@ impl Viewer {
             self.blame_at = None;
             self.load_annotations(false);
         }
-        [self.save_at, self.diff_at, self.blame_at].into_iter().flatten().min()
+        if self.unread_at.is_some_and(|t| t <= now) {
+            self.unread_at = None;
+            self.reload_if_stale(self.base_stamp.clone());
+        }
+        [self.save_at, self.diff_at, self.blame_at, self.unread_at].into_iter().flatten().min()
     }
 
     // MARK: Loading
@@ -326,6 +343,11 @@ impl Viewer {
     /// `open`, scrolled back to `origin`: where a tab's file was when it was left (#120).
     pub fn open_at(&mut self, request: DiffRequest, line: Option<usize>, preserve_scroll: bool, origin: Option<Point>) {
         if Some(&request) == self.request.as_ref() {
+            // It could not be read (#172): asked for again, it is read again.
+            if self.is_unread() {
+                self.load(request, line, preserve_scroll);
+                return;
+            }
             if let Some(line) = line {
                 if self.document().is_some() && !self.is_loading {
                     self.reveal(line);
@@ -377,12 +399,27 @@ impl Viewer {
         }
     }
 
+    /// What was asked for could not be read (#172), and says so in the place of the file.
+    fn is_unread(&self) -> bool {
+        !self.is_loading && self.document().is_some_and(|d| d.is_unread)
+    }
+
     pub fn base_stamp(&self) -> Option<&str> {
         self.base_stamp.as_deref()
     }
 
     pub fn set_base_stamp(&mut self, stamp: Option<String>) {
         self.base_stamp = stamp;
+    }
+
+    /// Whether a merge, rebase, cherry-pick or revert is going on in the project on screen.
+    pub fn set_merging(&mut self, merging: bool) {
+        if self.is_merging != merging {
+            self.is_merging = merging;
+            if !self.is_loading {
+                self.refresh_conflicts();
+            }
+        }
     }
 
     /// Reloads when the file on disk (or the base revision) changed since it was loaded.
@@ -392,8 +429,14 @@ impl Viewer {
     /// Ctrl+Z takes back.
     pub fn reload_if_stale(&mut self, base: Option<String>) {
         let Some(request) = self.request.clone() else { return };
+        if self.is_unread() {
+            return self.load(request, None, false);
+        }
         if self.is_loading || matches!(request.source, Source::Commit { .. } | Source::Revision { .. }) {
             return;
+        }
+        if self.document().is_some_and(|d| d.is_submodule) {
+            return self.reload_submodule(request);
         }
         let current = signature(&request, base.as_deref());
         if Some(&current) == self.signature.as_ref() {
@@ -423,6 +466,26 @@ impl Viewer {
         }
         let data = read_file(&editor.full_path());
         self.compare_with_file(data, current, base_moved);
+    }
+
+    /// The commit a submodule is at (#170) shows in no date or size: git is asked again. What is on screen stays, with
+    /// what is selected in it, while the answer is the same.
+    fn reload_submodule(&mut self, request: DiffRequest) {
+        self.jobs.spawn(
+            move || {
+                let fresh = diff::load(&request);
+                (request, fresh)
+            },
+            |viewer: &mut Viewer, (request, fresh): (DiffRequest, DiffDocument)| {
+                if viewer.is_loading || viewer.request.as_ref() != Some(&request) {
+                    return;
+                }
+                let Some(shown) = viewer.document().filter(|d| d.is_submodule) else { return };
+                if !fresh.is_unread && (!fresh.is_submodule || fresh.left.lines() != shown.left.lines() || fresh.right.lines() != shown.right.lines()) {
+                    viewer.reload();
+                }
+            },
+        );
     }
 
     /// `data`, just read from the file being edited (None when it is gone), against what was last read or written.
@@ -484,6 +547,11 @@ impl Viewer {
                 self.events.push(ViewerEvent::Left(leaving, self.canvas.scroll_origin()));
             }
         }
+        let shows_it = !self.is_loading && self.request.as_ref() == Some(&request) && self.document().is_some_and(|d| !d.is_unread);
+        if self.request.as_ref() != Some(&request) {
+            self.unread_tries = 0;
+        }
+        self.unread_at = None;
         self.request = Some(request.clone());
         self.pending_line = line;
         self.load_generation += 1;
@@ -492,18 +560,44 @@ impl Viewer {
         let stamp = self.base_stamp.clone();
         self.jobs.spawn(
             move || {
+                // Taken before the file is read: a tool may write it once more meanwhile, and that is news (#172).
+                let signature = signature(&request, stamp.as_deref());
                 let doc = diff::load(&request);
-                (request, doc)
+                (request, doc, signature, stamp)
             },
-            move |viewer: &mut Viewer, (request, doc): (DiffRequest, DiffDocument)| {
+            move |viewer: &mut Viewer, (request, doc, signature, stamp): (DiffRequest, DiffDocument, String, Option<String>)| {
                 if viewer.load_generation != generation || viewer.request.as_ref() != Some(&request) {
                     return;
                 }
-                viewer.signature = Some(signature(&request, stamp.as_deref()));
+                if doc.is_unread {
+                    viewer.ask_again_later();
+                } else {
+                    viewer.unread_tries = 0;
+                }
+                if doc.is_unread && shows_it {
+                    // What is on screen stays there, and the next look at the file asks again (#172).
+                    viewer.signature = None;
+                    viewer.is_loading = false;
+                    viewer.pending_line = None;
+                    return;
+                }
+                viewer.signature = Some(signature);
                 viewer.loaded_stamp = stamp;
                 viewer.apply(doc, preserve_scroll);
             },
         );
+    }
+
+    /// Git or the disk may give the file a moment later, and until then nothing else need happen in the project (#172):
+    /// asks again after a second, then after two, four, up to half a minute. What is on another computer is looked at
+    /// every few seconds anyway.
+    fn ask_again_later(&mut self) {
+        if self.request.as_ref().is_some_and(|r| crate::core::ssh::is_remote(&r.root)) {
+            return;
+        }
+        let pause = Duration::from_secs((1 << self.unread_tries.min(5)).min(30));
+        self.unread_tries += 1;
+        self.unread_at = Some(Instant::now() + pause);
     }
 
     fn apply(&mut self, doc: DiffDocument, preserve_scroll: bool) {
@@ -800,6 +894,8 @@ impl Viewer {
         }
         let target: i64 = match self.canvas.focused_hunk {
             Some(current) if !self.detached_from_focus => current as i64 + delta as i64,
+            // Two texts just pasted are where the pasting left them: the differences are gone through from the start.
+            None if self.texts.is_some() && !self.detached_from_focus => if delta > 0 { 0 } else { count as i64 - 1 },
             _ if delta > 0 => {
                 // After manual scrolling, continue from what is on screen rather than the old focus.
                 let top = self.canvas.top_row();
@@ -828,6 +924,10 @@ impl Viewer {
 
     /// At the last change the first press only hints; a second press moves to the next file.
     fn step_file_with_confirmation(&mut self, delta: i32) {
+        if self.texts.is_some() {
+            self.step_round_texts(delta);
+            return;
+        }
         let armed = self.armed.is_some_and(|(d, at)| d == delta && at.elapsed() < Duration::from_secs(3));
         if self.hunk_count() == 0 || armed {
             self.armed = None;
@@ -865,6 +965,10 @@ impl Viewer {
 
     /// Ignore Whitespace changed: the document is read again with the new setting.
     pub fn set_ignore_whitespace(&mut self, ignore: bool) {
+        if self.texts.is_some() {
+            self.ignore_whitespace_in_texts(ignore);
+            return;
+        }
         let Some(mut request) = self.request.clone() else { return };
         if request.ignore_whitespace == ignore {
             return;
@@ -912,7 +1016,8 @@ impl Viewer {
             if side == Side::Left && doc.is_plain_file {
                 continue;
             }
-            // The left side repeats every unchanged line; only its changed lines are navigation stops.
+            // The left side repeats every unchanged line; only its changed lines are navigation stops (all of them while
+            // a text to compare it with has yet to be pasted).
             let mut hunk = 0;
             let hunks = doc.hunks();
             for (index, line) in doc.buffer(side).lines().iter().enumerate() {
@@ -923,7 +1028,7 @@ impl Viewer {
                 if ranges.is_empty() {
                     continue;
                 }
-                let stop = if side == Side::Right {
+                let stop = if side == Side::Right || doc.right.is_blank() {
                     true
                 } else {
                     while hunk < hunks.len() && hunks[hunk].left_start + hunks[hunk].left_count <= index {
@@ -1156,6 +1261,10 @@ impl Viewer {
     }
 
     fn did_edit(&mut self) {
+        if self.texts.is_some() {
+            self.texts_edited();
+            return;
+        }
         // Typing in the preview tab keeps it open (#120).
         self.events.push(ViewerEvent::Edited);
         self.update_dirty();
@@ -1373,11 +1482,15 @@ impl Viewer {
     // MARK: Editing: keeping the diff current
 
     /// Works the diff out again after a pause in the typing. Until then the changes are moved along by the edits.
-    fn schedule_diff(&mut self) {
+    pub(super) fn schedule_diff(&mut self) {
         self.diff_at = Some(Instant::now() + DIFF_DELAY);
     }
 
     fn rediff(&mut self) {
+        if self.texts.is_some() {
+            self.rediff_texts();
+            return;
+        }
         let (Some(editor), Some(doc)) = (self.canvas.editor.as_ref(), self.canvas.document()) else { return };
         if doc.is_plain_file {
             return;
@@ -1426,16 +1539,34 @@ impl Viewer {
 
     // MARK: Conflicts
 
-    /// A file git is merging, shown against one of its versions: its conflict markers get buttons.
+    /// A file git is merging, shown against one of its versions: its conflict markers get buttons. One that was
+    /// `git add`ed with them still in it is resolved as far as git knows; until the merge is done they count all the
+    /// same (D#156).
     pub fn shows_conflicts(&self) -> bool {
-        self.request.as_ref().is_some_and(|r| r.kind == Some(ChangeKind::Conflicted) && matches!(r.source, Source::Worktree { .. }))
+        self.request.as_ref().is_some_and(|r| {
+            matches!(r.source, Source::Worktree { .. })
+                && (r.kind == Some(ChangeKind::Conflicted) || (self.is_merging && r.is_against_head() && self.conflict_count > 0))
+        })
     }
 
-    /// Finds the conflicts in the text on screen again (after it loaded, or was edited).
+    /// A staged file (#35) with conflict markers in it, during a merge: they can be resolved once it is unstaged.
+    pub fn shows_staged_conflicts(&self) -> bool {
+        self.is_merging && self.conflict_count > 0 && self.request.as_ref().is_some_and(|r| r.is_staged())
+    }
+
+    /// Finds the conflicts in the text on screen again (after it loaded, or was edited, or a merge began or ended).
     fn refresh_conflicts(&mut self) {
-        let blocks = if self.shows_conflicts() { self.document().map(|d| ConflictBlock::find(d.right.lines())).unwrap_or_default() } else { Vec::new() };
+        let looks = self.request.as_ref().is_some_and(|r| {
+            (r.kind == Some(ChangeKind::Conflicted) && matches!(r.source, Source::Worktree { .. }))
+                || (self.is_merging && (r.is_against_head() || r.is_staged()))
+        });
+        let blocks = match self.document() {
+            Some(d) if looks && !d.is_plain_file && matches!(d.content, Content::Text) => ConflictBlock::find(d.right.lines()),
+            _ => Vec::new(),
+        };
         self.conflict_count = blocks.len();
-        self.canvas.conflicts = blocks;
+        self.canvas.conflicts = if self.shows_conflicts() { blocks } else { Vec::new() };
+        self.canvas.shows_revert_buttons = self.can_revert_hunks();
     }
 
     /// Replaces conflict `index` with HEAD's lines, the incoming ones, or both: an edit of the text, which Ctrl+Z
@@ -1564,7 +1695,7 @@ impl Viewer {
     /// What `git blame` reads for the document on screen: the file in the working tree (rev None) or in a commit.
     fn blame_target(&self) -> Option<(String, Option<String>)> {
         let request = self.request.as_ref()?;
-        if self.is_loading || !self.is_text_document() || self.loose {
+        if self.is_loading || !self.is_text_document() || self.loose || self.document().is_some_and(|d| d.is_submodule) {
             return None;
         }
         match &request.source {
@@ -1587,7 +1718,7 @@ impl Viewer {
             }
             Source::Revision { hash } => Some((request.path.clone(), Some(hash.clone()))),
             // The index's version is in no commit and in no file to read.
-            Source::Staged { .. } => None,
+            Source::Staged { .. } | Source::Folders { .. } => None,
         }
     }
 
@@ -1809,5 +1940,315 @@ mod tests {
             })
             .collect();
         assert_eq!(led, ["file README.md", "address https://example.com"]);
+    }
+
+    /// Another commit checked out in a submodule (#170) shows in no date or size of a file: the diff on screen follows.
+    #[test]
+    fn a_submodule_on_screen_follows_its_commit() {
+        if !crate::core::git::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let git = |at: &str, args: &[&str]| {
+            let identity = ["-c", "user.name=Test Author", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"];
+            std::fs::create_dir_all(base.join(at)).unwrap();
+            let output = crate::core::git::cmd(&base.join(at), identity.iter().chain(args).copied()).run().unwrap();
+            String::from_utf8_lossy(&output).trim().to_string()
+        };
+        git("core", &["init", "-q", "-b", "main"]);
+        let steps: Vec<String> = (0..3)
+            .map(|_| {
+                git("core", &["commit", "-q", "--allow-empty", "-m", "Step"]);
+                git("core", &["rev-parse", "HEAD"])
+            })
+            .collect();
+        git("app", &["init", "-q", "-b", "main"]);
+        git("app", &["submodule", "add", "-q", "../core", "lib"]);
+        git("app", &["commit", "-q", "-m", "With the library"]);
+        git("app/lib", &["checkout", "-q", "--detach", &steps[0]]);
+
+        let mut viewer = Viewer::default();
+        viewer.open(
+            DiffRequest {
+                root: base.join("app"),
+                path: "lib".to_string(),
+                old_path: None,
+                kind: Some(ChangeKind::Modified),
+                source: Source::Worktree { base: "HEAD".to_string() },
+                ignore_whitespace: false,
+                index_version: None,
+            },
+            None,
+            false,
+        );
+        let shown = |viewer: &Viewer| {
+            let doc = viewer.document()?;
+            Some((doc.left.lines().first()?.clone(), doc.right.lines().first()?.clone()))
+        };
+        let sides = |step: usize| Some((format!("Subproject commit {}", steps[2]), format!("Subproject commit {}", steps[step])));
+        let settle = |viewer: &mut Viewer, step: usize| {
+            for _ in 0..500 {
+                viewer.tick();
+                if !viewer.is_loading && shown(viewer) == sides(step) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("still {:?}", shown(viewer));
+        };
+        settle(&mut viewer, 0);
+        assert!(!viewer.can_revert_hunks() && !viewer.can_annotate() && viewer.editor().is_none());
+
+        // The same answer leaves what is on screen, with what is selected in it.
+        let generation = viewer.load_generation;
+        viewer.reload_if_stale(None);
+        for _ in 0..40 {
+            viewer.tick();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(viewer.load_generation, generation);
+
+        git("app/lib", &["checkout", "-q", "--detach", &steps[1]]);
+        viewer.reload_if_stale(None);
+        settle(&mut viewer, 1);
+    }
+
+    /// What cannot be read is not taken for what is not there (#172): without its committed version a changed file showed
+    /// whole, as a new one, until another file had been looked at. The same cases as in the Mac app's `UnreadFileTests`.
+    #[test]
+    fn a_file_that_could_not_be_read_is_read_again() {
+        if !crate::core::git::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=Test Author", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"];
+            let output = crate::core::git::cmd(&root, identity.iter().chain(args).copied()).run().unwrap();
+            String::from_utf8_lossy(&output).trim().to_string()
+        };
+        let notes = root.join("notes.txt");
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(&notes, "one\ntwo\nthree\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "Start"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        std::fs::write(&notes, "one\ntwo, changed\nthree\n").unwrap();
+        let request = |source: Source| DiffRequest {
+            root: root.clone(),
+            path: "notes.txt".to_string(),
+            old_path: None,
+            kind: Some(ChangeKind::Modified),
+            source,
+            ignore_whitespace: false,
+            index_version: None,
+        };
+        let local = || request(Source::Worktree { base: "HEAD".to_string() });
+        let settled = |viewer: &mut Viewer| {
+            for _ in 0..2000 {
+                viewer.tick();
+                if !viewer.is_loading {
+                    let doc = viewer.document().expect("a document");
+                    return match &doc.content {
+                        Content::Text => format!("{} lines, -{} +{}", doc.right.lines().len(), doc.deletions(), doc.additions()),
+                        _ => "not read".to_string(),
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("still loading");
+        };
+
+        // The branch cannot be read for a moment, as when something writes it.
+        let (branch, away) = (root.join(".git/refs/heads/main"), root.join(".git/away"));
+        let mut viewer = Viewer::default();
+        std::fs::rename(&branch, &away).unwrap();
+        viewer.open(local(), None, false);
+        assert_eq!(settled(&mut viewer), "not read");
+        viewer.reload_if_stale(None);
+        assert_eq!(settled(&mut viewer), "not read");
+        std::fs::rename(&away, &branch).unwrap();
+        viewer.reload_if_stale(None);
+        assert_eq!(settled(&mut viewer), "3 lines, -1 +1");
+
+        // Already on screen, it stays there until it can be read again.
+        std::fs::rename(&branch, &away).unwrap();
+        std::fs::write(&notes, "one\ntwo, changed\nthree\nfour\n").unwrap();
+        viewer.reload_if_stale(None);
+        assert_eq!(settled(&mut viewer), "3 lines, -1 +1");
+        std::fs::rename(&away, &branch).unwrap();
+        viewer.reload_if_stale(None);
+        assert_eq!(settled(&mut viewer), "4 lines, -1 +2");
+
+        // A commit's change is asked for again too, though a commit never changes.
+        git(&["commit", "-q", "-a", "-m", "More"]);
+        let second = git(&["rev-parse", "HEAD"]);
+        let version = git(&["rev-parse", &format!("{first}:notes.txt")]);
+        let object = root.join(".git/objects").join(&version[..2]).join(&version[2..]);
+        let commit = || request(Source::Commit { hash: second.clone(), parent: Some(first.clone()) });
+        std::fs::rename(&object, &away).unwrap();
+        viewer.open(commit(), None, false);
+        assert_eq!(settled(&mut viewer), "not read");
+        std::fs::rename(&away, &object).unwrap();
+        viewer.open(commit(), None, false);
+        assert_eq!(settled(&mut viewer), "4 lines, -1 +2");
+
+        // Nobody asks: it is read again by itself, where the message is and where the file is on screen already.
+        let by_itself = |viewer: &mut Viewer, expected: &str| {
+            let started = Instant::now();
+            while settled(viewer) != expected {
+                assert!(started.elapsed() < Duration::from_secs(20), "still {}", settled(viewer));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        std::fs::rename(&branch, &away).unwrap();
+        std::fs::write(&notes, "one\ntwo\nthree\nfour, changed\n").unwrap();
+        viewer.open(local(), None, false);
+        assert_eq!(settled(&mut viewer), "not read");
+        std::fs::rename(&away, &branch).unwrap();
+        by_itself(&mut viewer, "4 lines, -2 +2");
+        std::fs::rename(&branch, &away).unwrap();
+        std::fs::write(&notes, "one\n").unwrap();
+        viewer.reload_if_stale(None);
+        assert_eq!(settled(&mut viewer), "4 lines, -2 +2");
+        std::fs::rename(&away, &branch).unwrap();
+        by_itself(&mut viewer, "1 lines, -3 +0");
+        assert!(viewer.unread_at.is_none() && viewer.unread_tries == 0);
+
+        // What the commit really does not have is new, whatever the list said.
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        viewer.open(DiffRequest { path: "new.txt".to_string(), ..local() }, None, false);
+        assert_eq!(settled(&mut viewer), "1 lines, -0 +1");
+    }
+
+    /// A file written again while its diff was being made, by a tool that empties it first, say: what was read is old by
+    /// the time it shows, so the next look reads it again (#172).
+    #[test]
+    fn a_file_written_while_it_is_read_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "").unwrap();
+        let mut viewer = Viewer::default();
+        let request = DiffRequest {
+            root: root.clone(),
+            path: "notes.txt".to_string(),
+            old_path: None,
+            kind: None,
+            source: Source::File,
+            ignore_whitespace: false,
+            index_version: None,
+        };
+        viewer.open(request, None, false);
+        // Long enough for the empty file to be read, not yet shown.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+        let settle = |viewer: &mut Viewer| {
+            for _ in 0..2000 {
+                viewer.tick();
+                if !viewer.is_loading {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        settle(&mut viewer);
+        viewer.reload_if_stale(None);
+        settle(&mut viewer);
+        assert_eq!(viewer.document().unwrap().right.lines(), ["one", "two"]);
+    }
+
+    /// Conflict markers in a file that git takes for resolved, because it was `git add`ed with them (D#156): until the
+    /// merge is done they get their buttons all the same. The same cases as in `MergeConflictTests.swift`.
+    #[test]
+    fn a_file_added_with_its_markers_keeps_the_buttons() {
+        use crate::app::project::Project;
+        use crate::app::settings::Settings;
+        use crate::app::App;
+        use crate::core::git::Stage;
+        if !crate::core::git::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| crate::core::git::cmd(&root, args.iter().copied()).run().is_ok();
+        let story = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n";
+        let commit = |text: &str, message: &str| {
+            std::fs::write(root.join("story.txt"), text).unwrap();
+            assert!(git(&["add", "-A"]) && git(&["commit", "-q", "-m", message]));
+        };
+        assert!(git(&["init", "-q", "-b", "main"]));
+        for (key, value) in [
+            ("user.name", "Test Author"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+            ("merge.conflictStyle", "merge"),
+            ("core.autocrlf", "false"),
+        ] {
+            assert!(git(&["config", key, value]));
+        }
+        commit(story, "Start");
+        assert!(git(&["checkout", "-q", "-b", "other"]));
+        commit(&story.replace("two", "two of theirs").replace("eight", "eight of theirs"), "Theirs");
+        assert!(git(&["checkout", "-q", "main"]));
+        commit(&story.replace("two", "two of ours").replace("eight", "eight of ours"), "Ours");
+        assert!(!git(&["merge", "-q", "other"]), "it stops at the conflicts");
+
+        let mut app = App::new(Settings::load(&dir.path().join("settings.ini")));
+        app.projects = vec![Project::new(1, root.clone())];
+        app.next_project_id = 2;
+        app.selected = Some(1);
+        let settle = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+            app.projects[0].refresh();
+            for _ in 0..500 {
+                app.tick();
+                app.drain_events();
+                if !app.projects[0].is_refreshing && !app.is_applying_edit {
+                    app.sync_viewer();
+                    if !app.viewer.is_loading && app.viewer.document().is_some() && done(app) {
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{what}: {:?}, {} conflicts", app.viewer.request, app.viewer.conflict_count);
+        };
+
+        // As git left it: a conflict, also with none of its markers left.
+        settle(&mut app, "in conflict", &|app| app.viewer.conflict_count == 2);
+        assert_eq!(app.viewer.request.as_ref().unwrap().kind, Some(ChangeKind::Conflicted));
+        assert!(app.viewer.shows_conflicts() && app.viewer.canvas.conflicts.len() == 2);
+
+        // With the staging area (#35) the staged half cannot be typed in: it says so, and leads to the one that can.
+        assert!(git(&["add", "story.txt"]));
+        app.set_staging_area(true);
+        settle(&mut app, "staged", &|app| app.viewer.shows_staged_conflicts());
+        assert!(!app.viewer.shows_conflicts() && app.viewer.canvas.conflicts.is_empty());
+        app.unstage_to_resolve("story.txt", 1);
+        settle(&mut app, "unstaged", &|app| app.viewer.shows_conflicts());
+        assert!(!app.viewer.shows_staged_conflicts());
+        assert_eq!(app.projects[0].changes().iter().map(|c| c.stage).collect::<Vec<_>>(), [Some(Stage::Unstaged)]);
+
+        // Without it the file is a changed one, resolved as far as git knows.
+        app.set_staging_area(false);
+        settle(&mut app, "a changed file", &|app| app.viewer.shows_conflicts() && app.projects[0].changes()[0].stage.is_none());
+        assert_eq!(app.viewer.request.as_ref().unwrap().kind, Some(ChangeKind::Modified));
+        assert!(app.viewer.canvas.conflicts.len() == 2 && !app.viewer.can_revert_hunks());
+        app.viewer.resolve_conflict(0, ConflictChoice::Theirs);
+        assert!(app.viewer.conflict_count == 1 && app.viewer.shows_conflicts());
+        app.viewer.resolve_conflict(0, ConflictChoice::Both);
+        assert!(app.viewer.conflict_count == 0 && !app.viewer.shows_conflicts(), "nothing left to say");
+        let resolved = story.replace("two", "two of theirs").replace("eight", "eight of ours\neight of theirs");
+        assert_eq!(std::fs::read_to_string(root.join("story.txt")).unwrap(), resolved);
+        settle(&mut app, "resolved", &|app| app.viewer.can_revert_hunks() && app.viewer.canvas.shows_revert_buttons);
+        // Taken back in the editor, the last one is there again.
+        app.viewer.undo_in_editor();
+        assert!(app.viewer.conflict_count == 1 && !app.viewer.canvas.shows_revert_buttons);
+
+        // With the merge over, markers are text.
+        assert!(git(&["merge", "--quit"]));
+        settle(&mut app, "after the merge", &|app| !app.viewer.is_merging);
+        assert!(!app.viewer.shows_conflicts() && app.viewer.canvas.conflicts.is_empty() && app.viewer.can_revert_hunks());
     }
 }

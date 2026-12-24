@@ -32,7 +32,7 @@ extension ViewerModel {
 
     /// What `git blame` reads for the document on screen: the file in the working tree (rev nil) or in a commit.
     private func blameTarget() -> (path: String, rev: String?)? {
-        guard let request, !isStandalone, let doc = document, case .text = doc.content, !isLoading else { return nil }
+        guard let request, !isStandalone, let doc = document, case .text = doc.content, !doc.isSubmodule, !isLoading else { return nil }
         switch request.source {
         case .file:
             return (request.path, nil)
@@ -44,6 +44,8 @@ extension ViewerModel {
         case .commit(let hash, _):
             if request.kind == .deleted { return nil }
             return (request.path, hash)
+        case .folders:
+            return nil
         case .revision(let hash):
             return (request.path, hash)
         case .staged:

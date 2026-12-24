@@ -58,12 +58,22 @@ extension WorkingTree {
             _ = try await Git.run(args, in: root)
         } catch {
             try? await git(["rm", "--cached", "-q", "--ignore-unmatch"], paths: untracked, in: root)
+            // Git before 2.25 takes no list of paths from a file (#145): the same commit, put together in an index of
+            // its own.
+            if lacksPathList(error.localizedDescription) {
+                return try await commit(message: message, whole: changes, partial: [], amend: amend, in: root)
+            }
             throw error
         }
         let hash = try await Git.runString(["rev-parse", "HEAD"], in: root).trimmingCharacters(in: .whitespacesAndNewlines)
         let line = try await Git.runString(["rev-list", "--parents", "-n", "1", hash], in: root)
         let isRoot = line.split(separator: " ").count <= 1
         return CommitResult(hash: hash, isRoot: isRoot, fileCount: changes.count, message: text, amended: amended)
+    }
+
+    /// Git's words for an option it does not know: "error: unknown option `pathspec-from-file=…'".
+    static func lacksPathList(_ message: String) -> Bool {
+        message.split(separator: "\n").contains { $0.contains("unknown option") && $0.contains("pathspec-from-file") }
     }
 
     /// The commit an amend replaces: HEAD, which must exist.
@@ -379,10 +389,12 @@ extension WorkingTree {
     /// with each of those lines the way HEAD's (`old`) has it. A removed line stays; an added one does not come.
     ///
     /// Within a change the two sides go row by row, so a modified line that stays out keeps its place among the lines
-    /// that go in. Bytes are copied as they are, so encodings and line endings stay what they were.
+    /// that go in. Bytes are copied as they are, so encodings and line endings stay what they were; only when HEAD's
+    /// version ends all of its lines another way than `new` does, its lines take the ending of those around them.
     /// Returns nil when `hunks` do not fit the two versions, or a line of `excluded` does not hold its text.
     static func partialContent(old: Data, new: Data, hunks: [Hunk], excluded: Set<ChangeLine>) -> Data? {
         guard !HunkPatch.isUTF16(old), !HunkPatch.isUTF16(new) else { return nil }
+        let old = LineEndings.matching(old, to: new)
         let oldLines = HunkPatch.lineRanges(old), newLines = HunkPatch.lineRanges(new)
         let oldText = TextCodec.splitLines(TextCodec.decode(old)), newText = TextCodec.splitLines(TextCodec.decode(new))
         guard oldText.count == oldLines.count, newText.count == newLines.count else { return nil }

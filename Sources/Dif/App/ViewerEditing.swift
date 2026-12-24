@@ -110,6 +110,7 @@ extension ViewerModel {
     // MARK: Canvas
 
     func canvasDidEdit(_ canvas: CodeCanvasView) {
+        if texts != nil { return textsEdited() }
         onEdit?()
         syncMarkdown(takingCaret: true)
         updateDirty()
@@ -325,6 +326,7 @@ extension ViewerModel {
     }
 
     private func rediff() {
+        if texts != nil { return rediffTexts() }
         guard let editor, let doc = document, doc === editor.document, !doc.isPlainFile else { return }
         if editor.marked != nil {
             scheduleDiff()
@@ -365,17 +367,28 @@ extension ViewerModel {
 
     // MARK: Conflicts
 
-    /// A file git is merging, shown against one of its versions: its conflict markers get buttons.
+    /// A file git is merging, shown against one of its versions: its conflict markers get buttons. One that was
+    /// `git add`ed with them still in it is resolved as far as git knows; until the merge is done they count all the
+    /// same (D#156).
     var showsConflicts: Bool {
-        guard let request, request.kind == .conflicted, case .worktree = request.source else { return false }
-        return true
+        guard let request, case .worktree = request.source else { return false }
+        return request.kind == .conflicted || (isMerging && request.isAgainstHead && conflictCount > 0)
     }
 
-    /// Finds the conflicts in the text on screen again (after it loaded, or was edited).
+    /// A staged file (#35) with conflict markers in it, during a merge: they can be resolved once it is unstaged.
+    var showsStagedConflicts: Bool { isMerging && conflictCount > 0 && request?.isStaged == true }
+
+    /// Finds the conflicts in the text on screen again (after it loaded, or was edited, or a merge began or ended).
     func refreshConflicts() {
-        let blocks = showsConflicts ? ConflictBlock.find(in: document?.right.lines ?? []) : []
-        container?.canvas.conflicts = blocks
+        var blocks: [ConflictBlock] = []
+        if let request, let document, !document.isPlainFile, case .text = document.content {
+            var looks = isMerging && (request.isAgainstHead || request.isStaged)
+            if request.kind == .conflicted, case .worktree = request.source { looks = true }
+            if looks { blocks = ConflictBlock.find(in: document.right.lines) }
+        }
         if conflictCount != blocks.count { conflictCount = blocks.count }
+        container?.canvas.conflicts = showsConflicts ? blocks : []
+        container?.canvas.showsRevertButtons = canRevertHunks
     }
 
     /// Replaces conflict `index` with HEAD's lines, the incoming ones, or both: an edit of the text, which ⌘Z takes back.

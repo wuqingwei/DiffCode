@@ -115,11 +115,20 @@ pub fn commit(message: &str, changes: &[FileChange], amend: bool, root: &Path) -
     }
     if let Err(e) = git::run(root, args) {
         let _ = git_paths(&["rm", "--cached", "-q", "--ignore-unmatch"], &untracked, root, &[]);
+        // Git before 2.25 takes no list of paths from a file (#145): the same commit, put together in an index of its own.
+        if lacks_path_list(&e.message()) {
+            return commit_partial(message, changes, &[], amend, root);
+        }
         return Err(e.into());
     }
     let hash = head(root)?;
     let is_root = is_root_commit(&hash, root)?;
     Ok(CommitResult { hash, is_root, file_count: changes.len(), message: text, amended })
+}
+
+/// Git's words for an option it does not know: "error: unknown option `pathspec-from-file=…'".
+fn lacks_path_list(message: &str) -> bool {
+    message.lines().any(|line| line.contains("unknown option") && line.contains("pathspec-from-file"))
 }
 
 /// A changed line of a file, against HEAD: one that HEAD has and the working tree does not (`removed`), or the other
@@ -200,11 +209,11 @@ pub fn pending_diff(whole: &[FileChange], partial: &[PartialFile], amend: bool, 
 }
 
 /// An index of DiffCode's own, in a folder that goes when this does, holding what a commit would have.
-struct StagedIndex {
+pub(crate) struct StagedIndex {
     scratch: Scratch,
     index_arg: String,
     /// The branch has no commit yet: the index was started empty.
-    unborn: bool,
+    pub(crate) unborn: bool,
     /// Every path put in, the old path of a rename too.
     paths: Vec<String>,
 }
@@ -215,7 +224,7 @@ impl StagedIndex {
     }
 
     /// Git, pointed at this index.
-    fn cmd(&self, root: &Path, args: Vec<String>) -> git::Cmd {
+    pub(crate) fn cmd(&self, root: &Path, args: Vec<String>) -> git::Cmd {
         git::cmd(root, args).env("GIT_INDEX_FILE", self.index_arg.clone())
     }
 }
@@ -223,7 +232,7 @@ impl StagedIndex {
 /// Puts together, in an index started from HEAD, `whole` as they are on disk and `partial` without the lines left out
 /// of them. Fails, changing nothing, if a partial file's picked lines cannot be found in it again, or it is a kind of
 /// file that can only be committed whole.
-fn stage(whole: &[FileChange], partial: &[PartialFile], root: &Path) -> Result<StagedIndex> {
+pub(crate) fn stage(whole: &[FileChange], partial: &[PartialFile], root: &Path) -> Result<StagedIndex> {
     // Every partial file's content first: if one cannot be worked out, nothing is done.
     let mut contents: Vec<(String, Vec<u8>)> = Vec::new();
     for file in partial {
@@ -480,12 +489,14 @@ pub fn relocate(
 /// with each of those lines the way HEAD's (`old`) has it. A removed line stays; an added one does not come.
 ///
 /// Within a change the two sides go row by row, so a modified line that stays out keeps its place among the lines
-/// that go in. Bytes are copied as they are, so encodings and line endings stay what they were.
+/// that go in. Bytes are copied as they are, so encodings and line endings stay what they were; only when HEAD's version
+/// ends all of its lines another way than `new` does, its lines take the ending of those around them.
 /// Returns None when `hunks` do not fit the two versions, or a line of `excluded` does not hold its text.
 pub fn partial_content(old: &[u8], new: &[u8], hunks: &[Hunk], excluded: &HashSet<ChangeLine>) -> Option<Vec<u8>> {
     if diff::is_utf16(old) || diff::is_utf16(new) {
         return None;
     }
+    let old = &*text_codec::ending_like(old, new);
     let old_lines = line_ranges(old);
     let new_lines = line_ranges(new);
     let old_text = text_codec::split_lines(&text_codec::decode(old));
@@ -583,6 +594,17 @@ mod tests {
         assert!(partial_content(old, new, &hunks, &ex).is_none());
     }
 
+    /// Lines left out of a file whose line endings changed end like the rest of it: the commit's version has no mixture.
+    #[test]
+    fn lines_left_out_end_like_the_others() {
+        let hunks = [Hunk::lines(1, 1, 1, 1), Hunk::lines(3, 0, 3, 1)];
+        let ex: HashSet<_> = [removed(1, "b"), added(1, "B")].into_iter().collect();
+        assert_eq!(partial_content(b"a\nb\nc\n", b"a\r\nB\r\nc\r\nd\r\n", &hunks, &ex).unwrap(), b"a\r\nb\r\nc\r\nd\r\n");
+        assert_eq!(partial_content(b"a\r\nb\r\nc\r\n", b"a\nB\nc\nd\n", &hunks, &ex).unwrap(), b"a\nb\nc\nd\n");
+        // Both ways in one of them already: as they are.
+        assert_eq!(partial_content(b"a\nb\nc\n", b"a\r\nB\nc\r\nd\r\n", &hunks, &ex).unwrap(), b"a\r\nb\nc\r\nd\r\n");
+    }
+
     #[test]
     fn relocate_follows_moved_lines() {
         let new: Vec<String> = ["new top", "a", "B", "c", "d"].iter().map(|s| s.to_string()).collect();
@@ -593,6 +615,50 @@ mod tests {
         assert_eq!(lost, 0);
         assert!(lines.contains(&added(4, "d")));
         assert!(lines.contains(&removed(1, "b")));
+    }
+
+    /// Git before 2.25 refuses `--pathspec-from-file` (#145), and the commit is put together in an index of its own
+    /// instead: the same commit, with the same left staged and changed.
+    #[test]
+    fn without_a_path_list_the_commit_is_the_same() {
+        assert!(lacks_path_list("error: unknown option `pathspec-from-file=C:\\Temp\\paths'\nusage: git commit [<options>] [--] <pathspec>..."));
+        assert!(!lacks_path_list("lint: unknown option\nerror: pathspec-from-file"));
+        if !git::is_available() {
+            return;
+        }
+        let results: Vec<[String; 5]> = [false, true]
+            .into_iter()
+            .map(|own_index| {
+                let dir = repo();
+                let root = dir.path();
+                for (name, text) in [("a.txt", "a\n"), ("gone.txt", "gone\n"), ("old.txt", "moved as it is\n"), ("staged.txt", "s\n")] {
+                    std::fs::write(root.join(name), text).unwrap();
+                }
+                sh(root, &["add", "."]);
+                sh(root, &["commit", "-q", "-m", "init"]);
+                std::fs::write(root.join("a.txt"), "A\n").unwrap();
+                std::fs::remove_file(root.join("gone.txt")).unwrap();
+                sh(root, &["mv", "old.txt", "new name.txt"]);
+                std::fs::write(root.join("fresh.txt"), "fresh\n").unwrap();
+                std::fs::write(root.join("staged.txt"), "S\n").unwrap();
+                sh(root, &["add", "staged.txt"]);
+                std::fs::write(root.join("left.txt"), "left\n").unwrap();
+                let status = git::status(root, None).unwrap();
+                let ticked: Vec<FileChange> = status.changes.into_iter().filter(|c| !matches!(c.path.as_str(), "staged.txt" | "left.txt")).collect();
+                assert_eq!(ticked.len(), 4, "{ticked:?}");
+                let result = if own_index { commit_partial("Four", &ticked, &[], false, root) } else { commit("Four", &ticked, false, root) }.unwrap();
+                assert_eq!((result.file_count, result.is_root), (4, false));
+                [
+                    sh(root, &["ls-tree", "-r", "HEAD"]),
+                    sh(root, &["log", "--format=%s"]),
+                    sh(root, &["status", "--porcelain"]),
+                    sh(root, &["diff", "--cached", "--name-status"]),
+                    sh(root, &["ls-files", "-s"]),
+                ]
+            })
+            .collect();
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0][3].trim(), "M\tstaged.txt");
     }
 
     #[test]
@@ -623,6 +689,29 @@ mod tests {
 
         undo_commit(&result, root).unwrap();
         assert_eq!(sh(root, &["log", "--format=%s"]).trim(), "init");
+    }
+
+    /// The same where the repository's own rules have CRLF in the working tree and LF in git: only the change that was
+    /// ticked is in the commit.
+    #[test]
+    fn commit_partial_where_the_repository_converts_line_endings() {
+        if !git::is_available() {
+            return;
+        }
+        let dir = repo();
+        let root = dir.path();
+        std::fs::write(root.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+        std::fs::write(root.join("f.txt"), "a\r\nb\r\nc\r\n").unwrap();
+        sh(root, &["add", "."]);
+        sh(root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("f.txt"), "a\r\nB\r\nc\r\nd\r\n").unwrap();
+        let change = git::status(root, None).unwrap().changes.remove(0);
+        assert_eq!(partial_sides(&change, root).unwrap().hunks, [Hunk::lines(1, 1, 1, 1), Hunk::lines(3, 0, 3, 1)]);
+        let partial = PartialFile { change, excluded: [removed(1, "b"), added(1, "B")].into_iter().collect() };
+        commit_partial("Part", &[], &[partial], false, root).unwrap();
+        assert_eq!(sh(root, &["show", "HEAD:f.txt"]), "a\nb\nc\nd\n");
+        assert_eq!(sh(root, &["diff", "--numstat"]), "1\t1\tf.txt\n");
+        assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), b"a\r\nB\r\nc\r\nd\r\n");
     }
 
     /// A merge whose other side deleted a file: git staged the deletion, so the file is in neither the index nor the

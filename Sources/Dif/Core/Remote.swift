@@ -56,17 +56,41 @@ extension Git {
     /// The markers `operation(in:)` looks for, in its order.
     private static let operationMarkers = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
 
-    /// `operation(in:)` wherever the repository is: on another computer (#13) one command looks for every marker.
-    static func currentOperation(in gitDirectory: URL) async -> RepoOperation? {
-        guard let target = gitDirectory.sshTarget else { return operation(in: gitDirectory) }
-        let script = "cd -- \(SSH.quote(gitDirectory.remotePath)) || exit 3; for n in \(operationMarkers.joined(separator: " ")); do [ -e \"$n\" ] && echo \"$n\"; done; exit 0"
-        guard let reply = try? await SSH.run(script, on: target), reply.status == 0 else { return nil }
-        let found = Set(String(decoding: reply.output, as: UTF8.self).split(separator: "\n").map(String.init))
-        return operation { found.contains($0) }
+    /// Prints the linked work trees whose folders are there, as git keeps them in its directory
+    /// (`worktrees/<name>/gitdir` names the `.git` file of one, from there when it is not a whole path).
+    private static let lookForWorktrees = #"""
+        for n in worktrees/*/gitdir; do
+          [ -f "$n" ] || continue
+          g=
+          IFS= read -r g <"$n"
+          case $g in /*|[A-Za-z]:*) at=$g;; *) at=${n%/gitdir}/$g;; esac
+          [ -e "$at" ] && printf 'worktree %s\n' "$g"
+        done
+        """#
+
+    /// `operation(in:)` wherever the repository is; and, on another computer (#13), the linked work trees git has there
+    /// (#166), as text that changes when one comes, goes or moves. A folder there cannot be watched, and one command
+    /// looks for all of it: a new work tree is noticed at the next look, without a round trip of its own. Nil for the
+    /// second on this Mac, or when it could not be asked.
+    static func state(in gitDirectory: URL) async -> (operation: RepoOperation?, worktrees: String?) {
+        guard let target = gitDirectory.sshTarget else { return (operation(in: gitDirectory), nil) }
+        let script = "cd -- \(SSH.quote(gitDirectory.remotePath)) || exit 3\n"
+            + "for n in \(operationMarkers.joined(separator: " ")); do [ -e \"$n\" ] && echo \"$n\"; done\n" + lookForWorktrees + "\nexit 0"
+        guard let reply = try? await SSH.run(script, on: target), reply.status == 0 else { return (nil, nil) }
+        let found = String(decoding: reply.output, as: UTF8.self).split(separator: "\n").map(String.init)
+        let worktrees = found.filter { $0.hasPrefix("worktree ") }.map { String($0.dropFirst("worktree ".count)) }
+        return (operation { found.contains($0) }, worktrees.joined(separator: "\n"))
     }
 
-    /// What git is in the middle of, from the marker files it keeps in its directory.
+    /// `operation(in:)` wherever the repository is.
+    static func currentOperation(in gitDirectory: URL) async -> RepoOperation? {
+        await state(in: gitDirectory).operation
+    }
+
+    /// What git is in the middle of, from the marker files it keeps in its directory, on this Mac.
     static func operation(in gitDirectory: URL) -> RepoOperation? {
+        // One on another computer is `currentOperation`'s: a path there means nothing here.
+        guard !gitDirectory.isSSH else { return nil }
         let fm = FileManager.default
         return operation { fm.fileExists(atPath: gitDirectory.appendingPathComponent($0).path) }
     }
@@ -157,7 +181,8 @@ extension Git {
     }
 
     /// - Parameter autostash: puts local changes aside first and back afterwards.
-    static func pull(mode: PullMode, autostash: Bool, in dir: URL) async throws {
+    /// - Parameter source: the branch to pull (#143); nil for the one the current branch follows.
+    static func pull(mode: PullMode, autostash: Bool, from source: RemoteBranch? = nil, in dir: URL) async throws {
         var args = ["pull", "--quiet"]
         switch mode {
         case .configured: break
@@ -167,6 +192,7 @@ extension Git {
         // A merge commit takes git's own message; there is no editor to ask.
         if mode != .rebase { args.append("--no-edit") }
         if autostash { args.append("--autostash") }
+        if let source { args += [source.remote, "refs/heads/" + source.branch] }
         _ = try await run(args, in: dir, environment: ["GIT_EDITOR": "true", "GIT_MERGE_AUTOEDIT": "no"])
     }
 
@@ -265,7 +291,16 @@ extension Git {
 enum ConflictSide {
     case ours, theirs
 
-    var flag: String { self == .ours ? "--ours" : "--theirs" }
+    /// The number git's index keeps this side's version under.
+    fileprivate var stage: String { self == .ours ? "2" : "3" }
+}
+
+/// Which sides of a conflict have the file: they can also clash over one that either deleted.
+struct ConflictSides: Hashable {
+    var ours = false
+    var theirs = false
+
+    func has(_ side: ConflictSide) -> Bool { side == .ours ? ours : theirs }
 }
 
 extension Git {
@@ -274,10 +309,78 @@ extension Git {
         _ = try await run(["--literal-pathspecs", "add", "--"] + paths, in: dir)
     }
 
-    /// Resolves a file in conflict by taking one side whole.
+    /// A version of a file that clashed, as the index keeps it.
+    private struct Version {
+        var path: String
+        /// The side it is of: 1 for the common ancestor, 2 for HEAD, 3 for what comes in.
+        var stage: String
+        var mode: String
+        var blob: String
+    }
+
+    /// Has the index list the versions of files in conflict.
+    private static let inConflict = "--unmerged"
+    /// The same for files that were in conflict and were added since: git keeps them until the next checkout or merge.
+    private static let addedSince = "--resolve-undo"
+
+    /// The versions of the file at `path`, or of all files.
+    private static func versions(_ which: String, path: String? = nil, in dir: URL) async throws -> [Version] {
+        let data = try await run(["--literal-pathspecs", "ls-files", which, "--full-name", "-z"] + (path.map { ["--", $0] } ?? []), in: dir)
+        return data.split(separator: 0).compactMap { entry in
+            // "<mode> <blob> <side>\t<path>"
+            let parts = String(decoding: entry, as: UTF8.self).split(separator: "\t", maxSplits: 1).map(String.init)
+            let fields = parts.first?.split(separator: " ").map(String.init) ?? []
+            guard parts.count == 2, fields.count == 3 else { return nil }
+            return Version(path: parts[1], stage: fields[2], mode: fields[0], blob: fields[1])
+        }
+    }
+
+    /// Finds the files among `changes` that were in conflict in the merge going on and were added since. Git takes them
+    /// for resolved, but either side can still be taken whole (discussion 156).
+    static func noteAddedConflicts(in changes: inout [FileChange], of dir: URL) async {
+        guard changes.contains(where: { $0.kind != .conflicted }), let added = try? await versions(addedSince, in: dir) else { return }
+        var found: [String: ConflictSides] = [:]
+        for version in added {
+            var sides = found[version.path] ?? ConflictSides()
+            if version.stage == ConflictSide.ours.stage { sides.ours = true }
+            if version.stage == ConflictSide.theirs.stage { sides.theirs = true }
+            found[version.path] = sides
+        }
+        for index in changes.indices where changes[index].kind != .conflicted {
+            changes[index].conflict = found[changes[index].path]
+        }
+    }
+
+    /// Resolves a file in conflict by taking one side whole: its version, or no file where that side deleted it. Also for
+    /// one that was added since, as often as one likes.
     static func takeSide(_ side: ConflictSide, path: String, in dir: URL) async throws {
-        _ = try await run(["--literal-pathspecs", "checkout", side.flag, "--", path], in: dir)
-        try await markResolved([path], in: dir)
+        var known = try await versions(inConflict, path: path, in: dir)
+        // A commit does not make git forget them: they count only while the merge is going on.
+        if known.isEmpty, let gitDirectory = await gitDirectory(in: dir), await currentOperation(in: gitDirectory) != nil {
+            known = try await versions(addedSince, path: path, in: dir)
+        }
+        guard !known.isEmpty else {
+            throw WorkingTree.Failure(message: L("It is not in conflict any more.", "它已经不在冲突中了。"))
+        }
+        let version = known.first { $0.stage == side.stage }
+        let isSubmodule = known.contains { $0.mode == "160000" }
+        // A submodule that is checked out moves along, unless it is there already.
+        let place = isSubmodule ? await Submodule.place(of: path, in: dir) : nil
+        let moves = place != nil && place?.commit != version?.blob
+        if moves, place?.hasChanges == true {
+            throw WorkingTree.Failure(message: Submodule.Obstacle.changesInside.message((path as NSString).lastPathComponent))
+        }
+        guard let version else {
+            // A submodule goes only when nothing in it would be lost: git looks, unless it is forced.
+            _ = try await run(["--literal-pathspecs", "rm", "--quiet", "--ignore-unmatch"] + (isSubmodule ? [] : ["--force"]) + ["--", path], in: dir)
+            return
+        }
+        _ = try await run(["update-index", "--add", "--cacheinfo", "\(version.mode),\(version.blob),\(path)"], in: dir)
+        if !isSubmodule {
+            _ = try await run(["--literal-pathspecs", "checkout", "--", path], in: dir)
+        } else if moves, let failure = await Submodule.follow(path, in: dir).failure {
+            throw failure
+        }
     }
 
     /// Whether `data` still has git's conflict markers in it (a line starting with `<<<<<<< ` or `>>>>>>> `).

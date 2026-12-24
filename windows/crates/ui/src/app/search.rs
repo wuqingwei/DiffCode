@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use super::commands::commands;
+use super::commands::{belongs, commands, english_titles, found};
 use super::project::ProjectId;
 use super::project_scripts::ProjectScript;
 use super::{App, Popup};
@@ -14,8 +14,10 @@ use crate::core::diff::{self, Content, DiffRequest, Side, Source};
 use crate::core::fuzzy;
 use crate::core::git::{self, CancelToken, ChangeKind, GrepHit, GrepOptions};
 use crate::core::history::{self, GitRef, RefKind};
-use crate::core::history_edits::{self, StashEntry};
-use crate::core::lang::l;
+use crate::core::history_edits::{self, MergeOptions, StashEntry};
+use crate::core::remote::{self, RemoteBranch};
+use super::push_targets::{new_remote_branches, RemoteBranchUse};
+use crate::core::lang::{is_chinese, l, speaking};
 use crate::core::lf;
 use crate::icons::Icon;
 use crate::text_field::TextField;
@@ -33,14 +35,26 @@ pub enum QuickOpenMode {
     Branches,
     /// The stash list.
     Stashes,
+    /// The branches to merge into the current one (Git ▸ Merge…, #133).
+    Merge,
+    /// Where to push to or pull from (#143).
+    RemoteBranches,
+}
+
+impl QuickOpenMode {
+    /// A picker of branches, rather than of files or actions.
+    fn lists_branches(self) -> bool {
+        matches!(self, QuickOpenMode::Branches | QuickOpenMode::Merge | QuickOpenMode::RemoteBranches)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum QuickItem {
     File { project: ProjectId, path: String, positions: Vec<usize>, kind: Option<ChangeKind> },
-    Action { id: &'static str, title: String, shortcut: String, icon: Icon },
+    /// `english`: the name it was found by, where that is not the one on screen.
+    Action { id: &'static str, title: String, english: Option<String>, shortcut: String, icon: Icon },
     /// A script of the current project, to run (#121).
-    Script { script: ProjectScript, title: String },
+    Script { script: ProjectScript, title: String, english: Option<String> },
     /// A branch or tag to compare with; `positions` are the matched bytes of its short name.
     Ref { r: GitRef, positions: Vec<usize> },
     /// Whatever was typed, taken as a commit to compare with.
@@ -49,6 +63,8 @@ pub enum QuickItem {
     Stash { entry: StashEntry, positions: Vec<usize> },
     /// Stash Changes…, at the top of the stash list.
     StashChanges { count: usize },
+    /// A branch the remote does not have yet, to push to (#143).
+    NewRemoteBranch(RemoteBranch),
 }
 
 pub struct QuickOpen {
@@ -65,6 +81,14 @@ pub struct QuickOpen {
     refs: Option<Vec<GitRef>>,
     /// The stash list, read as it opens.
     stashes: Option<Vec<StashEntry>>,
+    /// Git ▸ Merge…'s boxes (#133), kept while DiffCode runs, as the IDE's dialog keeps them.
+    pub merge_options: MergeOptions,
+    /// The branch Git ▸ Merge… merges into, for its header.
+    pub merge_target: String,
+    /// What a remote branch is picked for, and the project it is in, which need not be the one shown (#143).
+    pub remote_use: RemoteBranchUse,
+    pub remote_project: Option<ProjectId>,
+    remotes: Vec<String>,
 }
 
 impl Default for QuickOpen {
@@ -80,6 +104,11 @@ impl Default for QuickOpen {
             generation: 0,
             refs: None,
             stashes: None,
+            merge_options: MergeOptions::default(),
+            merge_target: String::new(),
+            remote_use: RemoteBranchUse::Pull,
+            remote_project: None,
+            remotes: Vec::new(),
         }
     }
 }
@@ -97,16 +126,40 @@ fn parse_query(raw: &str) -> (String, Option<usize>) {
     (trimmed.to_string(), None)
 }
 
+/// What Git ▸ Merge… offers (#133): the branches but the current one, as the IDE's dialog lists them; favourites (the
+/// Git graph's stars, main and master unless unstarred) first, then local branches, then remote ones, each most recent
+/// first (as `refs` come). Tags and commits are typed.
+pub fn merge_candidates(refs: Vec<GitRef>, favorites: &HashMap<String, bool>) -> Vec<GitRef> {
+    let favorite = |r: &GitRef| {
+        if let Some(choice) = favorites.get(&r.name) {
+            return *choice;
+        }
+        let path = match r.kind {
+            RefKind::Remote => r.name.strip_prefix("refs/remotes/").and_then(|p| p.split_once('/')).map(|(_, name)| name),
+            _ => r.name.strip_prefix("refs/heads/"),
+        };
+        matches!(path, Some("main" | "master"))
+    };
+    let mut list: Vec<(usize, bool, GitRef)> = refs
+        .into_iter()
+        .filter(|r| r.kind != RefKind::Tag && !(r.kind == RefKind::Local && r.is_head))
+        .enumerate()
+        .map(|(i, r)| (i, favorite(&r), r))
+        .collect();
+    list.sort_by(|(ia, fa, a), (ib, fb, b)| fb.cmp(fa).then((a.kind != RefKind::Local).cmp(&(b.kind != RefKind::Local))).then(ia.cmp(ib)));
+    list.into_iter().map(|(_, _, r)| r).collect()
+}
+
 impl App {
     pub fn show_quick_open(&mut self, scope: QuickOpenMode) {
         let q = &mut self.quick_open;
         q.scope = scope;
         // Like the IDE, reopening keeps the previous query selected so typing replaces it.
-        if matches!(scope, QuickOpenMode::Recent | QuickOpenMode::Actions | QuickOpenMode::Branches | QuickOpenMode::Stashes) {
+        if !matches!(scope, QuickOpenMode::All | QuickOpenMode::Files) {
             q.field.set_text("");
         }
         q.field.select_all();
-        if scope == QuickOpenMode::Branches {
+        if scope.lists_branches() {
             q.refs = None;
         }
         if scope == QuickOpenMode::Stashes {
@@ -120,7 +173,8 @@ impl App {
     }
 
     pub fn set_quick_open_scope(&mut self, scope: QuickOpenMode) {
-        if scope != self.quick_open.scope {
+        // With no project there are only actions to find.
+        if scope != self.quick_open.scope && !self.is_comparison_window() {
             self.quick_open.scope = scope;
             self.update_quick_open();
         }
@@ -129,7 +183,7 @@ impl App {
     /// Tab and Shift+Tab walk All → Files → Actions.
     pub fn cycle_quick_open_scope(&mut self, delta: isize) {
         let scope = self.quick_open.scope;
-        if matches!(scope, QuickOpenMode::Branches | QuickOpenMode::Stashes) {
+        if scope.lists_branches() || scope == QuickOpenMode::Stashes {
             return;
         }
         let order = [QuickOpenMode::All, QuickOpenMode::Files, QuickOpenMode::Actions];
@@ -144,7 +198,7 @@ impl App {
         let scope = self.quick_open.scope;
         let (text, _) = parse_query(&self.quick_open.field.text);
         let current = self.selected;
-        if scope == QuickOpenMode::Branches {
+        if scope.lists_branches() {
             self.update_branches(&text);
             return;
         }
@@ -153,31 +207,11 @@ impl App {
             self.update_stashes(&typed);
             return;
         }
-        let mut actions = Vec::new();
-        if matches!(scope, QuickOpenMode::Actions | QuickOpenMode::All) {
-            let needle = text.to_lowercase();
-            let list = commands(self);
-            let mut matched: Vec<&super::commands::Command> = list
-                .iter()
-                .filter(|c| if needle.is_empty() { scope == QuickOpenMode::Actions } else { c.title.to_lowercase().contains(&needle) })
-                .collect();
-            if needle.is_empty() {
-                // What was run lately comes first.
-                let recent = &self.settings.recent_actions;
-                matched.sort_by_key(|c| recent.iter().position(|r| r == c.id).unwrap_or(usize::MAX));
-            }
-            actions = matched
-                .into_iter()
-                .map(|c| QuickItem::Action { id: c.id, title: c.title.clone(), shortcut: c.shortcut_label(), icon: c.icon })
-                .collect();
-            let id = current.filter(|id| self.can_run_scripts(*id));
-            actions.extend(id.map(|id| self.scripts(id)).unwrap_or_default().into_iter().filter_map(|script| {
-                let name = &script.name;
-                let title = lf!("Run Script: {name}", "运行脚本：{name}");
-                let shows = if needle.is_empty() { scope == QuickOpenMode::Actions } else { title.to_lowercase().contains(&needle) };
-                shows.then_some(QuickItem::Script { script, title })
-            }));
-        }
+        let actions = match scope {
+            QuickOpenMode::Actions => self.actions(&text.to_lowercase()),
+            QuickOpenMode::All if !text.is_empty() => self.actions(&text.to_lowercase()),
+            _ => Vec::new(),
+        };
         if scope == QuickOpenMode::Actions {
             self.set_quick_items(actions, 0);
             return;
@@ -245,6 +279,42 @@ impl App {
         });
     }
 
+    /// The commands and the project's scripts found for what was typed, in lower case; all of them for nothing.
+    fn actions(&self, typed: &str) -> Vec<QuickItem> {
+        let mut list = commands(self);
+        list.retain(|c| belongs(self, c.id));
+        if typed.is_empty() {
+            // What was run lately comes first.
+            let recent = &self.settings.recent_actions;
+            list.sort_by_key(|c| recent.iter().position(|r| r == c.id).unwrap_or(usize::MAX));
+        }
+        let title_of = |script: &ProjectScript| {
+            let name = &script.name;
+            lf!("Run Script: {name}", "运行脚本：{name}")
+        };
+        let find = |title: &str, english: Option<&str>| match typed {
+            "" => Some((0, None)),
+            _ => found(typed, title, english).map(|(place, english)| (place, english.map(str::to_string))),
+        };
+        let names = english_titles(self);
+        let mut items: Vec<(usize, QuickItem)> = list
+            .into_iter()
+            .filter_map(|c| {
+                let (place, english) = find(&c.title, names.get(c.id).map(String::as_str))?;
+                Some((place, QuickItem::Action { id: c.id, shortcut: c.shortcut_label(), title: c.title, english, icon: c.icon }))
+            })
+            .collect();
+        let id = self.selected.filter(|id| self.can_run_scripts(*id));
+        items.extend(id.map(|id| self.scripts(id)).unwrap_or_default().into_iter().filter_map(|script| {
+            let title = title_of(&script);
+            let name = is_chinese().then(|| speaking(false, || title_of(&script)));
+            let (place, english) = find(&title, name.as_deref())?;
+            Some((place, QuickItem::Script { script, title, english }))
+        }));
+        items.sort_by_key(|(place, _)| *place);
+        items.into_iter().map(|(_, item)| item).collect()
+    }
+
     fn set_quick_items(&mut self, items: Vec<QuickItem>, selected: usize) {
         self.quick_open.items = items;
         self.quick_open.selected = selected;
@@ -254,7 +324,9 @@ impl App {
     /// The picker of what to compare with: local branches first (the current one at the top), then remote ones and
     /// tags; and, once something is typed that names none of them, that text as a commit.
     fn update_branches(&mut self, text: &str) {
-        let Some(url) = self.current_project().map(|p| p.url.clone()) else {
+        let scope = self.quick_open.scope;
+        let owner = if scope == QuickOpenMode::RemoteBranches { self.quick_open.remote_project } else { self.selected };
+        let Some(url) = owner.and_then(|id| self.project(id)).map(|p| p.url.clone()) else {
             self.set_quick_items(Vec::new(), 0);
             return;
         };
@@ -263,11 +335,15 @@ impl App {
             self.quick_open.items.clear();
             let generation = self.quick_open.generation;
             self.jobs.spawn(
-                move || history::refs(&url).unwrap_or_default(),
-                move |app: &mut App, refs: Vec<GitRef>| {
-                    if app.quick_open.generation != generation || app.quick_open.scope != QuickOpenMode::Branches {
+                move || {
+                    let remotes = if scope == QuickOpenMode::RemoteBranches { remote::remotes(&url) } else { Vec::new() };
+                    (history::refs(&url).unwrap_or_default(), remotes)
+                },
+                move |app: &mut App, (refs, remotes): (Vec<GitRef>, Vec<String>)| {
+                    if app.quick_open.generation != generation || !app.quick_open.scope.lists_branches() {
                         return;
                     }
+                    app.quick_open.remotes = remotes;
                     app.quick_open.is_indexing = false;
                     app.quick_open.refs = Some(refs);
                     app.update_quick_open();
@@ -275,16 +351,30 @@ impl App {
             );
             return;
         };
-        let rank = |k: RefKind| match k {
-            RefKind::Local => 0,
-            RefKind::Remote => 1,
-            RefKind::Tag => 2,
+        let for_remote = scope == QuickOpenMode::RemoteBranches;
+        let sorted: Vec<GitRef> = if scope == QuickOpenMode::Merge || for_remote {
+            let favorites = self.settings.branch_favorites.get(&url.to_string_lossy().into_owned()).cloned().unwrap_or_default();
+            merge_candidates(refs.into_iter().filter(|r| !for_remote || r.kind == RefKind::Remote).collect(), &favorites)
+        } else {
+            let rank = |k: RefKind| match k {
+                RefKind::Local => 0,
+                RefKind::Remote => 1,
+                RefKind::Tag => 2,
+            };
+            let mut sorted: Vec<(usize, GitRef)> = refs.into_iter().enumerate().collect();
+            sorted.sort_by(|(ia, a), (ib, b)| b.is_head.cmp(&a.is_head).then(rank(a.kind).cmp(&rank(b.kind))).then(ia.cmp(ib)));
+            sorted.into_iter().map(|(_, r)| r).collect()
         };
-        let mut sorted: Vec<(usize, GitRef)> = refs.into_iter().enumerate().collect();
-        sorted.sort_by(|(ia, a), (ib, b)| b.is_head.cmp(&a.is_head).then(rank(a.kind).cmp(&rank(b.kind))).then(ia.cmp(ib)));
-        let sorted: Vec<GitRef> = sorted.into_iter().map(|(_, r)| r).collect();
+        let new: Vec<QuickItem> = if for_remote {
+            let existing = sorted.iter().map(|r| r.short_name.clone()).collect();
+            let q = &self.quick_open;
+            new_remote_branches(&q.remote_use, text, &existing, &q.remotes).into_iter().map(QuickItem::NewRemoteBranch).collect()
+        } else {
+            Vec::new()
+        };
         let list = if text.is_empty() {
-            sorted.into_iter().take(200).map(|r| QuickItem::Ref { r, positions: Vec::new() }).collect()
+            // Its own name on a remote that lacks it is the likely one.
+            new.into_iter().chain(sorted.into_iter().take(200).map(|r| QuickItem::Ref { r, positions: Vec::new() })).collect()
         } else {
             let mut by_name: HashMap<String, GitRef> = HashMap::new();
             for r in &sorted {
@@ -295,9 +385,10 @@ impl App {
                 .into_iter()
                 .filter_map(|m| by_name.get(&m.path).map(|r| QuickItem::Ref { r: r.clone(), positions: m.positions }))
                 .collect();
-            if !by_name.contains_key(text) && !text.starts_with('-') {
+            if !for_remote && !by_name.contains_key(text) && !text.starts_with('-') {
                 list.push(QuickItem::Revision(text.to_string()));
             }
+            list.extend(new);
             list
         };
         self.set_quick_items(list, 0);
@@ -380,6 +471,30 @@ impl App {
                 if let Some(id) = self.selected {
                     self.run_script(&script, id);
                 }
+            }
+            QuickItem::Ref { r, .. } if self.quick_open.scope == QuickOpenMode::Merge => {
+                self.dismiss_popup(true);
+                let options = self.quick_open.merge_options;
+                if let Some(id) = self.selected {
+                    self.merge_revision_with(r.name, r.short_name, id, options, false);
+                }
+            }
+            QuickItem::Revision(text) if self.quick_open.scope == QuickOpenMode::Merge => {
+                self.dismiss_popup(true);
+                let options = self.quick_open.merge_options;
+                if let Some(id) = self.selected {
+                    self.merge_revision_with(text.clone(), text, id, options, false);
+                }
+            }
+            QuickItem::Ref { r, .. } if self.quick_open.scope == QuickOpenMode::RemoteBranches => {
+                self.dismiss_popup(true);
+                if let Some((remote, branch)) = history_edits::split_remote_branch(&r.short_name, &self.quick_open.remotes) {
+                    self.remote_branch_picked(RemoteBranch { remote, branch });
+                }
+            }
+            QuickItem::NewRemoteBranch(target) => {
+                self.dismiss_popup(true);
+                self.remote_branch_picked(target);
             }
             QuickItem::Ref { r, .. } => {
                 // A branch is compared from where it and HEAD forked: what this side changed, not what the other did
@@ -720,6 +835,191 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git_out(root: &std::path::Path, args: &[&str]) -> String {
+        git::cmd(root, args.iter().copied()).run_string().unwrap()
+    }
+
+    /// Runs what finished in the background until `done` holds.
+    fn settle(app: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..400 {
+            app.tick();
+            app.drain_events();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("it did not settle");
+    }
+
+    /// What Find Action lists for what was typed: the names on screen, and beside each the English one it was found by.
+    fn found_actions(app: &mut App, chinese: bool, typed: &str) -> Vec<(String, String)> {
+        speaking(chinese, || {
+            app.quick_open.scope = QuickOpenMode::Actions;
+            app.quick_open.field.set_text(typed);
+            app.update_quick_open();
+        });
+        let name = |item: &QuickItem| match item {
+            QuickItem::Action { title, english, .. } | QuickItem::Script { title, english, .. } => (title.clone(), english.clone().unwrap_or_default()),
+            _ => panic!("only actions"),
+        };
+        app.quick_open.items.iter().map(name).collect()
+    }
+
+    /// In a Chinese interface commands go by their English names too: people know git's words.
+    #[test]
+    fn commands_are_found_by_their_english_names_in_a_chinese_interface() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(crate::app::settings::Settings::load(&dir.path().join("settings.ini")));
+        app.projects.push(crate::app::project::Project::new(1, dir.path().to_path_buf()));
+        app.selected = Some(1);
+        app.settings.global_scripts = vec![ProjectScript::new("dev", "npm run dev")];
+        let pair = |title: &str, english: &str| (title.to_string(), english.to_string());
+
+        // The first is the one Enter runs: "push" is not to commit first, nor "tag" to turn the staging area on.
+        assert_eq!(found_actions(&mut app, true, "Push"), [pair("推送…", "Push…"), pair("提交并推送…", "Commit and Push…")]);
+        assert_eq!(found_actions(&mut app, false, "push"), [pair("Push…", ""), pair("Commit and Push…", "")]);
+        assert_eq!(found_actions(&mut app, true, "fetch")[0], pair("获取远程更新", "Fetch"));
+        assert_eq!(found_actions(&mut app, true, "start feature"), [pair("Git Flow：开始功能…", "Git Flow: Start Feature…")]);
+        assert_eq!(found_actions(&mut app, true, "run script"), [pair("运行脚本：dev", "Run Script: dev")]);
+
+        // What is on screen needs no English beside it.
+        let tag = found_actions(&mut app, true, "tag");
+        assert_eq!(tag[0], pair("新建标签 (Tag)…", ""));
+        assert!(tag[1..].contains(&pair("使用暂存区（开 / 关）", "Use the Staging Area (On/Off)")), "{tag:?}");
+        assert_eq!(found_actions(&mut app, false, "tag")[0], pair("New Tag…", ""));
+
+        // Typed in Chinese, only what is on screen counts, those alike as the menus have them.
+        assert_eq!(found_actions(&mut app, true, "推送"), [pair("推送…", ""), pair("提交并推送…", "")]);
+        let terminals: Vec<_> = commands_in(&app, true).into_iter().filter(|t| t.contains("终端")).map(|t| (t, String::new())).collect();
+        let (first, then): (Vec<_>, Vec<_>) = terminals.into_iter().partition(|(title, _)| title.starts_with("终端"));
+        assert_eq!(found_actions(&mut app, true, "终端"), [first, then].concat());
+        assert!(found_actions(&mut app, false, "推送").is_empty());
+
+        // Each of them, whatever its name is put together from.
+        let (shown, english) = (commands_in(&app, true), commands_in(&app, false));
+        for (title, name) in shown.iter().zip(&english) {
+            assert!(!name.contains(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{name}");
+            let hits = found_actions(&mut app, true, name);
+            assert!(hits.iter().any(|(hit, _)| hit == title), "{name}: {hits:?}");
+        }
+        assert_eq!(found_actions(&mut app, true, "").len(), shown.len() + 1, "all of them and the script for nothing typed");
+    }
+
+    fn commands_in(app: &App, chinese: bool) -> Vec<String> {
+        speaking(chinese, || commands(app)).into_iter().map(|c| c.title).collect()
+    }
+
+    fn listed(app: &App) -> Vec<String> {
+        app.quick_open
+            .items
+            .iter()
+            .map(|item| match item {
+                QuickItem::Ref { r, .. } => r.short_name.clone(),
+                QuickItem::Revision(text) => format!("#{text}"),
+                _ => "?".into(),
+            })
+            .collect()
+    }
+
+    /// Git ▸ Merge… from the picker to the squash's staged changes and back (#133).
+    #[test]
+    fn merge_picker_filters_squashes_and_undoes() {
+        if !git::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "Test Author"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "First"]);
+        git(&root, &["tag", "v1.0"]);
+        git(&root, &["checkout", "-q", "-b", "feature/login"]);
+        std::fs::write(root.join("login.txt"), "form\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "Login form"]);
+        git(&root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&root, &["commit", "-q", "-am", "Second"]);
+
+        let mut app = App::new(super::super::settings::Settings::load(&dir.path().join("settings.ini")));
+        let mut p = super::super::project::Project::new(1, root.clone());
+        p.refresh();
+        app.projects = vec![p];
+        app.next_project_id = 2;
+        app.selected = Some(1);
+        settle(&mut app, |app| app.projects[0].status.branch.is_some() && !app.projects[0].is_refreshing);
+
+        app.show_merge_picker();
+        assert_eq!(app.quick_open.scope, QuickOpenMode::Merge);
+        assert_eq!(app.quick_open.merge_target, "main");
+        settle(&mut app, |app| !app.quick_open.is_indexing && !app.quick_open.items.is_empty());
+        assert_eq!(listed(&app), ["feature/login"], "not the current branch, not the tag");
+        app.quick_open.field.set_text("v1.0");
+        app.update_quick_open();
+        assert_eq!(listed(&app), ["#v1.0"], "a tag is typed");
+        app.quick_open.field.set_text("login");
+        app.update_quick_open();
+        assert_eq!(listed(&app), ["feature/login", "#login"], "the branch first, what was typed after it");
+
+        app.quick_open.merge_options.squash = true;
+        app.activate_quick_item(None);
+        settle(&mut app, |app| app.toast.as_ref().is_some_and(|t| t.action.is_some()) && app.projects[0].activity.is_none());
+        assert_eq!(git_out(&root, &["diff", "--cached", "--name-only"]).trim(), "login.txt");
+        assert_eq!(git_out(&root, &["log", "-1", "--format=%s"]).trim(), "Second", "a squash commits nothing");
+        assert!(app.projects[0].commit_message.text.starts_with("Squashed commit of the following:"), "{}", app.projects[0].commit_message.text);
+        assert!(app.quick_open.merge_options.squash, "the boxes are kept for next time");
+
+        let undo = app.toast.take().and_then(|t| t.action).unwrap();
+        (undo.handler)(&mut app);
+        settle(&mut app, |app| app.projects[0].activity.is_none() && app.toast.is_some());
+        assert_eq!(git_out(&root, &["status", "--porcelain"]).trim(), "");
+        assert!(!root.join("login.txt").exists());
+        assert_eq!(app.projects[0].commit_message.text, "", "the squash's message goes with it");
+    }
+
+    #[test]
+    fn merge_lists_branches_but_the_current_one_favourites_first() {
+        fn r(name: &str, kind: RefKind, head: bool) -> GitRef {
+            let prefix = match kind {
+                RefKind::Local => "refs/heads/",
+                RefKind::Remote => "refs/remotes/",
+                RefKind::Tag => "refs/tags/",
+            };
+            GitRef {
+                name: format!("{prefix}{name}"),
+                short_name: name.into(),
+                kind,
+                target: String::new(),
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                upstream_gone: false,
+                is_head: head,
+                date: 0,
+            }
+        }
+        // As git lists them: most recent first.
+        let refs = vec![
+            r("topic", RefKind::Local, true),
+            r("origin/topic", RefKind::Remote, false),
+            r("v1.0", RefKind::Tag, false),
+            r("fix", RefKind::Local, false),
+            r("origin/main", RefKind::Remote, false),
+            r("main", RefKind::Local, false),
+            r("old", RefKind::Local, false),
+        ];
+        let names = |list: Vec<GitRef>| list.into_iter().map(|r| r.short_name).collect::<Vec<_>>();
+        assert_eq!(names(merge_candidates(refs.clone(), &HashMap::new())), ["main", "origin/main", "fix", "old", "origin/topic"]);
+        let starred: HashMap<String, bool> = [("refs/heads/old".to_string(), true), ("refs/remotes/origin/main".to_string(), false)].into();
+        assert_eq!(names(merge_candidates(refs, &starred)), ["main", "old", "fix", "origin/topic", "origin/main"]);
+    }
 
     #[test]
     fn parses_line_suffix() {

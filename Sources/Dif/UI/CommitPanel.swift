@@ -51,18 +51,13 @@ struct CommitPanel: View {
 
     var body: some View {
         @Bindable var settings = store.settings
-        let included = project.includedChanges
+        let totals = project.commitTotals
         let staging = project.isStaging
-        // Lines left out of a file do not count. In the staging-area mode (#35), the index's own counts are exact.
-        let out = staging ? [] : included.compactMap { project.excludedLines[$0.path] }
-        let partial = out.filter { !$0.isEmpty }.count
-        let outAdded = out.reduce(0) { $0 + $1.filter { !$0.removed }.count }, outRemoved = out.reduce(0) { $0 + $1.filter(\.removed).count }
-        let added = max(0, included.reduce(0) { $0 + ($1.additions ?? 0) } - outAdded)
-        let deleted = max(0, included.reduce(0) { $0 + ($1.deletions ?? 0) } - outRemoved)
+        let partial = totals.partial
         let operation = project.status.operation
         let merging = operation == .merge
         let amend = project.amend && operation == nil
-        let canCommit = (merging ? project.status.conflictCount == 0 : ((!included.isEmpty || amend) && operation == nil)) && !project.isCommitting
+        let canCommit = (merging ? project.status.conflictCount == 0 : ((totals.files > 0 || amend) && operation == nil)) && !project.isCommitting
             && !project.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // The list keeps at least a few rows.
         let ceiling = max(Settings.commitBoxRange.lowerBound, min(Settings.commitBoxRange.upperBound, Double(columnHeight) - 220))
@@ -70,15 +65,15 @@ struct CommitPanel: View {
                 HStack(spacing: 8) {
                     Text(merging ? (staging ? L("Finishing the merge: what is staged", "完成合并：提交暂存区里的内容")
                                             : L("Finishing the merge: what it brought, plus the ticked files", "完成合并：合并带来的改动，加上勾选的文件"))
-                                 : amend ? amendSummary(included: included.count, partial: partial)
-                                 : staging ? stagedSummary(included.count)
-                                 : L("\(included.count) of \(project.changes.count) files to commit", "将提交 \(included.count) / \(project.changes.count) 个文件")
+                                 : amend ? amendSummary(included: totals.files, partial: partial)
+                                 : staging ? stagedSummary(totals.files)
+                                 : L("\(totals.files) of \(project.changes.count) files to commit", "将提交 \(totals.files) / \(project.changes.count) 个文件")
                                    + (partial == 0 ? "" : L(" · \(partial) in part", " · \(partial) 个部分提交")))
                         .font(.ui(size: 11))
                         .foregroundStyle(Color.difText3)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    StatBadge(additions: added, deletions: deleted)
+                    StatBadge(additions: totals.added, deletions: totals.deleted)
                 }
                 if amend, let remote = project.amendPushedTo.first {
                     Label(L("\(project.status.shortHead) is already on \(remote) · it can then only be pushed by force",
@@ -93,13 +88,14 @@ struct CommitPanel: View {
                                         placeholder: L("Commit message", "提交说明"),
                                         focusToken: store.commitFocusToken,
                                         requestedAt: store.commitFocusRequestedAt,
-                                        onSubmit: { store.commitCurrent() },
+                                        onSubmit: { store.commitAsUsual() },
                                         onCancel: { store.focusList() },
                                         onFocusChange: { editing = $0 })
                         .padding(.horizontal, 4)
                         .padding(.top, 5)
                         .frame(maxHeight: .infinity)
-                    buttonRow(canCommit: canCommit, included: included.count, amend: amend)
+                    GenerationStatus(target: .project(project.id))
+                    buttonRow(canCommit: canCommit, included: totals.files, amend: amend)
                         .padding(.horizontal, 6)
                         .padding(.top, 4)
                         .padding(.bottom, 6)
@@ -164,44 +160,53 @@ struct CommitPanel: View {
             + (partial == 0 ? "" : L(" · \(partial) in part", " · \(partial) 个部分提交"))
     }
 
-    /// Inside the box, under the text: Amend and taking back the last commit on the left, Commit on the right.
+    /// Inside the box, under the text: Amend and taking back the last commit on the left, Commit on the right. In a narrow
+    /// column Undo shrinks to its arrow, then the button drops its shortcut, then Amend is only its box.
     private func buttonRow(canCommit: Bool, included: Int, amend: Bool) -> some View {
+        ViewThatFits(in: .horizontal) {
+            buttonRow(canCommit: canCommit, included: included, amend: amend, undoNamed: true, showsKey: true, amendNamed: true)
+            buttonRow(canCommit: canCommit, included: included, amend: amend, undoNamed: false, showsKey: true, amendNamed: true)
+            buttonRow(canCommit: canCommit, included: included, amend: amend, undoNamed: false, showsKey: false, amendNamed: true)
+            buttonRow(canCommit: canCommit, included: included, amend: amend, undoNamed: false, showsKey: false, amendNamed: false)
+        }
+    }
+
+    private func buttonRow(canCommit: Bool, included: Int, amend: Bool, undoNamed: Bool, showsKey: Bool, amendNamed: Bool) -> some View {
         HStack(spacing: 8) {
             if project.status.operation == nil, !project.status.isInitial || project.amend {
+                let name = L("Amend", "修改上次提交")
+                let tip = L("Replace the last commit with this one: its changes plus the ticked files, with this message",
+                            "用这次提交替换上一次提交：保留它的改动，加上勾选的文件，并使用这里的提交说明")
                 Toggle(isOn: Binding(get: { project.amend }, set: { store.setAmend($0, in: project) })) {
-                    Text(L("Amend", "修改上次提交")).font(.ui(size: 11.5)).foregroundStyle(Color.difText2)
+                    if amendNamed { Text(name).font(.ui(size: 11.5)).foregroundStyle(Color.difText2) }
                 }
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
                 .fixedSize()
                 .padding(.leading, 4)
-                .help(L("Replace the last commit with this one: its changes plus the ticked files, with this message",
-                        "用这次提交替换上一次提交：保留它的改动，加上勾选的文件，并使用这里的提交说明"))
+                .help(amendNamed ? tip : "\(name) · \(tip)")
+                .accessibilityLabel(name)
             }
             if let last = project.lastCommit {
                 let label = L("Undo \(last.shortHash)", "撤销 \(last.shortHash)")
                 let tip = last.amended != nil ? L("Undo the amend; the replaced commit comes back", "撤销这次修改，被替换的提交会恢复")
                                               : L("Undo the commit just made; its changes come back to the list", "撤销刚才的提交，改动会回到列表里")
-                // In a narrow column it shrinks to its arrow rather than squeezing the buttons on the right.
-                ViewThatFits(in: .horizontal) {
-                    undoButton(label: label).help(tip)
-                    undoButton(label: nil).help("\(label) · \(tip)")
-                }
+                undoButton(label: undoNamed ? label : nil).help(undoNamed ? tip : "\(label) · \(tip)")
             }
             Spacer(minLength: 4)
             if AppEnvironment.canRunAI, project.status.operation == nil {
                 GenerateMessageButton(target: .project(project.id))
             }
-            // Commit, and joined to it a ▾ with the other ways to commit (#68): Commit and Push.
+            // Commit, or Commit and Push, whichever was picked last (#121), and joined to it a ▾ with the other (#68).
             HStack(spacing: 0) {
-                Button { store.commitCurrent() } label: {
+                Button { store.commitAsUsual() } label: {
                     HStack(spacing: 6) {
                         if project.isCommitting {
                             ProgressView().controlSize(.small).scaleEffect(0.55).frame(width: UI.s(12), height: UI.s(12))
                         }
-                        Text(project.status.operation == .merge ? L("Commit Merge", "提交合并")
-                             : amend ? L("Amend Commit", "修改提交") : L("Commit", "提交")).font(.ui(size: 12, weight: .semibold))
-                        Text("⌘↩").font(.ui(size: 10, weight: .medium, design: .rounded)).opacity(0.65)
+                        Text(Self.commitTitle(merging: project.status.operation == .merge, amend: amend, thenPush: store.settings.commitThenPush))
+                            .font(.ui(size: 12, weight: .semibold))
+                        if showsKey { Text("⌘↩").font(.ui(size: 10, weight: .medium, design: .rounded)).opacity(0.65) }
                     }
                     .padding(.leading, 11)
                     .padding(.trailing, 9)
@@ -211,7 +216,7 @@ struct CommitPanel: View {
                 .buttonStyle(.plain)
                 .help(commitHelp(included: included, amend: amend))
                 Rectangle().fill(Color.difOnAccent.opacity(0.35)).frame(width: 1, height: UI.s(14))
-                Button { commitMenu() } label: {
+                Button { commitMenu(amend: amend) } label: {
                     Image(systemName: "chevron.down")
                         .font(.ui(size: 8.5, weight: .bold))
                         .frame(width: UI.s(20), height: UI.s(24))
@@ -227,12 +232,21 @@ struct CommitPanel: View {
         }
     }
 
-    /// The ▾ beside Commit: Commit and Push, the push dialog after it unless Settings say to push at once (#62, #68).
-    private func commitMenu() {
+    /// What the button is called: it always says whether a push comes after the commit (#121).
+    static func commitTitle(merging: Bool, amend: Bool, thenPush: Bool) -> String {
+        if merging { return thenPush ? L("Commit Merge and Push", "提交合并并推送") : L("Commit Merge", "提交合并") }
+        if amend { return thenPush ? L("Amend and Push", "修改并推送") : L("Amend Commit", "修改提交") }
+        return thenPush ? L("Commit and Push", "提交并推送") : L("Commit", "提交")
+    }
+
+    /// The ▾ beside the button: the way to commit that the button is not set to, which it is from then on (#121). A push
+    /// has its dialog first unless Settings say to push at once (#62, #68).
+    private func commitMenu(amend: Bool) {
         let menu = NSMenu()
-        menu.addItem(ClosureMenuItem(L("Commit and Push…", "提交并推送…"), key: "k", modifiers: [.command, .option]) { [store] in
-            store.commitCurrent(thenPush: true)
-        })
+        let thenPush = !store.settings.commitThenPush
+        let title = Self.commitTitle(merging: project.status.operation == .merge, amend: amend, thenPush: thenPush)
+        menu.addItem(ClosureMenuItem(thenPush && store.settings.confirmCommitPush ? title + "…" : title, key: thenPush ? "k" : "",
+                                     modifiers: [.command, .option]) { [store] in store.commitFromMenu(thenPush: thenPush) })
         popUpAtPointer(menu)
     }
 
@@ -257,15 +271,19 @@ struct CommitPanel: View {
             if project.status.conflictCount > 0 { return L("Resolve the conflicts first", "请先解决冲突") }
         } else if included == 0, !amend { return store.nothingToCommitHint(staging: project.isStaging) }
         if amend, !project.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return L("Replace the last commit (⌘↩)", "替换上一次提交 (⌘↩)")
+            return store.settings.commitThenPush ? L("Replace the last commit, then push (⌘↩)", "替换上一次提交，然后推送 (⌘↩)")
+                                           : L("Replace the last commit (⌘↩)", "替换上一次提交 (⌘↩)")
         }
         if project.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return L("Write a commit message first", "先写提交说明") }
+        if store.settings.commitThenPush {
+            return project.isStaging ? L("Commit what is staged, then push (⌘↩)", "提交暂存区里的内容，然后推送 (⌘↩)")
+                                     : L("Commit the ticked files, then push (⌘↩)", "提交勾选的文件，然后推送 (⌘↩)")
+        }
         return project.isStaging ? L("Commit what is staged (⌘↩)", "提交暂存区里的内容 (⌘↩)")
-                                       : L("Commit the ticked files (⌘↩)", "提交勾选的文件 (⌘↩)")
+                                 : L("Commit the ticked files (⌘↩)", "提交勾选的文件 (⌘↩)")
     }
 }
 
-/// A plain multi-line text view: ⌘↩ submits, Esc goes back to the list, ⇥ moves on rather than typing a tab.
 /// ✨ beside Commit: the AI command writes the message for what would be committed (#35). While it runs, the button
 /// shows that it does, and stops it.
 struct GenerateMessageButton: View {
@@ -298,6 +316,55 @@ struct GenerateMessageButton: View {
     }
 }
 
+/// While the AI writes the message for a commit box (#169): what it is doing and for how long, a way to stop it, and
+/// under that the newest line a command printed.
+struct GenerationStatus: View {
+    var target: MessageGeneration.Target
+    @Environment(AppStore.self) private var store
+    @State private var hovering = false
+
+    var body: some View {
+        if let running = store.messageGenerations[target] {
+            // Looked at once a second, however much the command prints.
+            TimelineView(.periodic(from: running.writingSince ?? Date(), by: 1)) { context in
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(running.status(at: context.date))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.difText2)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button { store.stopGeneratingMessage(for: target) } label: {
+                            Text(L("Stop", "停止"))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 6)
+                                .frame(height: UI.s(18))
+                                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hovering ? Color.difHover : Color.clear))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .onHover { hovering = $0 }
+                        .help(L("Stop \(running.name)", "停止 \(running.name)"))
+                    }
+                    .font(.ui(size: 11))
+                    if let line = running.progress.line {
+                        Text(line)
+                            .font(.ui(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Color.difText3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .padding(.top, 3)
+        }
+    }
+}
+
+/// A plain multi-line text view: ⌘↩ submits, Esc goes back to the list, ⇥ moves on rather than typing a tab.
 struct CommitMessageEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String

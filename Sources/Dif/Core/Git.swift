@@ -413,6 +413,15 @@ enum Git {
 
     /// The repository's work trees, the main one first. Empty when git could not say.
     static func worktrees(in dir: URL) async -> [Worktree] {
+        if dir.isSSH {
+            guard let (root, said) = await SSH.worktrees(in: dir) else { return [] }
+            var list = parseWorktrees(said)
+            // A git before 2.7 cannot list them: the one asked is what is known.
+            if list.isEmpty { list = [Worktree(path: root)] }
+            // By the path it was asked by: a link to its folder there names it too, which cannot be looked up from here.
+            for index in list.indices where list[index].path == root { list[index].path = dir.remotePath }
+            return list
+        }
         guard let text = try? await runString(["worktree", "list", "--porcelain"], in: dir) else { return [] }
         return parseWorktrees(text)
     }
@@ -427,6 +436,23 @@ enum Git {
     /// changes, which git otherwise refuses to.
     static func removeWorktree(at path: String, force: Bool, in dir: URL) async throws {
         _ = try await run(["worktree", "remove"] + (force ? ["--force"] : []) + ["--", path], in: dir)
+    }
+
+    /// The work tree other than `here` that has `branch` ("refs/heads/x") checked out (#131), as a URL like `here`'s;
+    /// one whose folder is gone is left to git to explain.
+    static func worktree(holding branch: String, in list: [Worktree], except here: URL) -> URL? {
+        list.lazy.filter { $0.branch == branch && !$0.isPrunable }
+            .map { here.sibling(atPath: $0.path) }
+            .first { !sameFolder($0, here) }
+    }
+
+    /// Whether two folders are one: git prints a work tree's real path, and a project may have been added by a link to
+    /// it.
+    static func sameFolder(_ a: URL, _ b: URL) -> Bool { folderKey(a) == folderKey(b) }
+
+    /// What `sameFolder` compares: the real path of a folder on this Mac, the whole address of one on another computer.
+    static func folderKey(_ url: URL) -> String {
+        url.isSSH ? url.projectKey : url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     static func parseWorktrees(_ text: String) -> [Worktree] {
@@ -603,6 +629,9 @@ struct FileChange: Identifiable, Hashable {
     var worktreeState: Character = " "
     /// The blob the index has for the file: it changes when only the index does.
     var indexHash: String?
+    /// For a file in conflict, the sides that have it; also for one that was added since, which git takes for resolved,
+    /// until the merge is done (discussion 156).
+    var conflict: ConflictSides?
 
     enum Stage: Hashable {
         case staged, unstaged
@@ -639,10 +668,14 @@ struct RepoStatus: Equatable {
     /// is not, a file with both in each.
     var staged: [FileChange] = []
     var unstaged: [FileChange] = []
+    /// `staged` then `unstaged`: the list the staging-area mode shows.
+    var split: [FileChange] = []
     /// Whether `staged` and `unstaged` were asked for: until a status read with them arrives, the lists are not split.
     var isSplit = false
     /// A merge, rebase, cherry-pick or revert that stopped for the user.
     var operation: RepoOperation?
+    /// On another computer, the linked work trees git has there (#166), as `Git.state` tells them.
+    var worktrees: String?
 
     var conflictCount: Int { changes.reduce(0) { $0 + ($1.kind == .conflicted ? 1 : 0) } }
 
@@ -655,12 +688,14 @@ extension Git {
         let data = try await run(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], in: dir)
         var status = parseStatus(data)
         status.isSplit = staging
-        if let gitDirectory { status.operation = await currentOperation(in: gitDirectory) }
+        if let gitDirectory { (status.operation, status.worktrees) = await state(in: gitDirectory) }
+        if status.operation != nil { await noteAddedConflicts(in: &status.changes, of: dir) }
         if !status.changes.isEmpty {
             await applyNumstat(to: &status, in: dir)
             if staging {
                 (status.staged, status.unstaged) = stagingEntries(status.changes)
                 await applyStagingNumstat(to: &status, in: dir)
+                status.split = status.staged + status.unstaged
             }
         }
         return status
@@ -774,7 +809,10 @@ extension Git {
                 // u XY sub m1 m2 m3 mW h1 h2 h3 path
                 let f = token.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false).map(String.init)
                 guard f.count == 11 else { continue }
-                status.changes.append(FileChange(path: f[10], oldPath: nil, kind: .conflicted, indexState: "U", worktreeState: "U"))
+                // A side that deleted the file has no mode for it.
+                status.changes.append(FileChange(path: f[10], oldPath: nil, kind: .conflicted, isSubmodule: f[2].hasPrefix("S"),
+                                                 indexState: "U", worktreeState: "U",
+                                                 conflict: ConflictSides(ours: f[4] != "000000", theirs: f[5] != "000000")))
             case "?":
                 status.changes.append(FileChange(path: String(token.dropFirst(2)), oldPath: nil, kind: .untracked,
                                                  indexState: "?", worktreeState: "?"))
@@ -822,6 +860,7 @@ extension Git {
             survey = await HostFiles.survey(root, paths: status.changes.filter { $0.kind != .deleted }.map(\.path))
             HostFiles.remember(survey, in: root)
         }
+        let counts = countsLines(ofUntracked: status.changes.reduce(0) { $0 + ($1.kind == .untracked ? 1 : 0) })
         for idx in status.changes.indices {
             let change = status.changes[idx]
             if let s = stats[change.path] {
@@ -830,13 +869,17 @@ extension Git {
             } else if change.kind == .untracked, root.isSSH, let lines = survey[change.path]?.lines {
                 status.changes[idx].additions = lines
                 status.changes[idx].deletions = 0
-            } else if change.kind == .untracked, !root.isSSH, let lines = lineCount(root.appendingPathComponent(change.path)) {
+            } else if change.kind == .untracked, !root.isSSH, counts, let lines = lineCount(root.appendingPathComponent(change.path)) {
                 // Untracked files are invisible to `git diff`; their lines are counted directly.
                 status.changes[idx].additions = lines
                 status.changes[idx].deletions = 0
             }
         }
     }
+
+    /// Whether the lines of that many untracked files are counted. Each file has to be opened and read, at every look
+    /// at the repository: with tens of thousands (#121) that took far longer than git's own list, which waited for it.
+    static func countsLines(ofUntracked count: Int) -> Bool { count <= 1000 }
 
     /// Lines in a text file of up to 512 KB; nil for anything bigger, binary or unreadable.
     static func lineCount(_ url: URL) -> Int? {
@@ -1031,6 +1074,40 @@ extension Git {
     /// Blob contents at `rev:path`, or nil when the path does not exist in that revision.
     static func blob(rev: String, path: String, in dir: URL) async -> Data? {
         try? await run(["cat-file", "blob", "\(rev):\(path)"], in: dir)
+    }
+
+    /// How long to wait before each further try at something that may be held for a moment, by what writes or scans it.
+    static let retryPauses: [UInt64] = [40_000_000, 120_000_000, 360_000_000]
+
+    /// `blob` for a diff, which must not take a version it could not read for one that is not there: the whole file would
+    /// show as new (#172). Nil when `rev` has no file at `path`; git failing at it is an error, after a few tries, as it does
+    /// at times while something else writes to the repository.
+    static func readBlob(rev: String, path: String, in dir: URL) async throws -> Data? {
+        var pauses = retryPauses[...]
+        while true {
+            do {
+                return try await run(["cat-file", "blob", "\(rev):\(path)"], in: dir)
+            } catch {
+                // The other computer (#13) was not reached: its connection has tries of its own.
+                if error is CancellationError || error is SSHError { throw error }
+                if let there = try? await hasFile(rev: rev, path: path, in: dir), !there { return nil }
+                guard let pause = pauses.popFirst() else { throw error }
+                try await Task.sleep(nanoseconds: pause)
+            }
+        }
+    }
+
+    /// Whether `rev` lists a file at `path`: not a folder, nor a submodule.
+    private static func hasFile(rev: String, path: String, in dir: URL) async throws -> Bool {
+        // The index, or what a conflict has there: "100644 <hash> <stage>\t<path>".
+        let stage = rev.hasPrefix(":") ? " " + rev.dropFirst() : ""
+        let listed = try await runString(stage.isEmpty ? ["ls-tree", "--full-tree", "-z", rev, "--", path]
+                                                       : ["ls-files", "-s", "-z", "--", ":(top,literal)\(path)"], in: dir)
+        return listed.split(separator: "\0").contains { line in
+            let parts = line.split(separator: "\t", maxSplits: 1)
+            guard parts.count == 2, parts[1] == path, parts[0].hasSuffix(stage) else { return false }
+            return parts[0].hasPrefix("100") || parts[0].hasPrefix("120")
+        }
     }
 
     /// Every tracked and untracked-but-not-ignored file, relative to the repository root. A file whose deletion is

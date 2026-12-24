@@ -204,6 +204,131 @@ impl AuthorAvatars {
     }
 }
 
+/// Where the projects show: a list in the sidebar, tabs along the top (#64), or pictures at the left edge (#148).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectPlace {
+    List,
+    Tabs,
+    Rail,
+}
+
+impl ProjectPlace {
+    pub const ALL: [ProjectPlace; 3] = [ProjectPlace::List, ProjectPlace::Tabs, ProjectPlace::Rail];
+
+    pub fn title(self) -> String {
+        match self {
+            ProjectPlace::List => l("List", "左侧列表"),
+            ProjectPlace::Tabs => l("Top Tabs", "顶部标签"),
+            ProjectPlace::Rail => l("Icons", "左侧图标栏"),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            ProjectPlace::List => "list",
+            ProjectPlace::Tabs => "tabs",
+            ProjectPlace::Rail => "rail",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<ProjectPlace> {
+        ProjectPlace::ALL.into_iter().find(|p| p.key() == key)
+    }
+}
+
+/// How the projects are listed (#142): as the user dragged them, or the one changed last first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectOrder {
+    Manual,
+    Recent,
+}
+
+impl ProjectOrder {
+    pub const ALL: [ProjectOrder; 2] = [ProjectOrder::Manual, ProjectOrder::Recent];
+
+    pub fn title(self) -> String {
+        match self {
+            ProjectOrder::Manual => l("My Order", "手动"),
+            ProjectOrder::Recent => l("Last Change", "最近修改"),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            ProjectOrder::Manual => "manual",
+            ProjectOrder::Recent => "recent",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<ProjectOrder> {
+        ProjectOrder::ALL.into_iter().find(|o| o.key() == key)
+    }
+}
+
+/// What a double-click on a branch in the Git graph does (#131): check it out, as it always did, or list what the
+/// current branch changed since it forked from that one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchDoubleClick {
+    Checkout,
+    Compare,
+}
+
+impl BranchDoubleClick {
+    pub const ALL: [BranchDoubleClick; 2] = [BranchDoubleClick::Checkout, BranchDoubleClick::Compare];
+
+    pub fn title(self) -> String {
+        match self {
+            BranchDoubleClick::Checkout => l("Check out", "检出"),
+            BranchDoubleClick::Compare => l("Show changes", "查看变更"),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            BranchDoubleClick::Checkout => "checkout",
+            BranchDoubleClick::Compare => "compare",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<BranchDoubleClick> {
+        BranchDoubleClick::ALL.into_iter().find(|c| c.key() == key)
+    }
+}
+
+/// How the Git graph's branch list of one repository was folded (#131): the sections closed and the folders open.
+/// Kept once the user folds or unfolds anything there; until then the list opens as it always did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchFolds {
+    /// "local", "remote", "tags", "recent".
+    pub closed_sections: Vec<String>,
+    /// "local:feature", "remote:origin", "remote:origin/release".
+    pub open_folders: Vec<String>,
+}
+
+impl BranchFolds {
+    /// One line of the file: `s:tags p:remote:origin`. Neither can hold a space: section keys are ours, and folder
+    /// keys are made of branch and remote names, which git never lets have one.
+    fn to_line(&self) -> String {
+        let mut sections = self.closed_sections.clone();
+        sections.sort();
+        let mut folders = self.open_folders.clone();
+        folders.sort();
+        sections.iter().map(|k| format!("s:{k}")).chain(folders.iter().map(|k| format!("p:{k}"))).collect::<Vec<_>>().join(" ")
+    }
+
+    fn from_line(line: &str) -> BranchFolds {
+        let mut folds = BranchFolds::default();
+        for word in line.split_whitespace() {
+            if let Some(k) = word.strip_prefix("s:") {
+                folds.closed_sections.push(k.to_string());
+            } else if let Some(k) = word.strip_prefix("p:") {
+                folds.open_folders.push(k.to_string());
+            }
+        }
+        folds
+    }
+}
+
 /// What writes commit messages (#35, #123).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiTool {
@@ -366,6 +491,12 @@ pub struct Settings {
     pub sidebar_visible: bool,
     pub list_visible: bool,
     pub viewer_visible: bool,
+    /// The Git graph is docked over the list and the viewer (#165), rather than dropping down from a branch; and folded
+    /// there to its toolbar.
+    pub graph_visible: bool,
+    pub graph_folded: bool,
+    /// The file tree is a tab beside Changes and Log (#167), rather than under the projects in the sidebar.
+    pub tree_in_list: bool,
     pub commit_box_height: f32,
     /// With the list across the top of the viewer (#43), the commit box stands at its right, this wide; and so do the
     /// selected commit's details in the Log (unscaled).
@@ -385,11 +516,15 @@ pub struct Settings {
     pub branch_favorites: HashMap<String, HashMap<String, bool>>,
     /// Each project's scripts in their order (#121), by the project's folder (`project_tree::key`).
     pub project_scripts: BTreeMap<String, Vec<ProjectScript>>,
+    /// The scripts every project has (#136), in their order.
+    pub global_scripts: Vec<ProjectScript>,
     /// The names the user gave projects in DiffCode (#127), by the project's folder (`project_tree::key`); the folders
     /// keep their own.
     pub project_names: BTreeMap<String, String>,
     /// The Git graph dropdown over the whole window (its Maximize button).
     pub git_graph_maximized: bool,
+    /// The Git graph shows its branch list, on its left (#165).
+    pub git_graph_branches: bool,
     /// How wide the Git graph's branch list is, as the user dragged it (unscaled); None is the usual width.
     pub git_graph_branches_width: Option<f32>,
     /// The Git graph shows the selected commit's message and files on its right (#77).
@@ -407,6 +542,8 @@ pub struct Settings {
     pub use_staging_area: bool,
     /// Commit and Push shows the push dialog before pushing (#62); off, it pushes to the upstream at once.
     pub confirm_commit_push: bool,
+    /// The commit button pushes after the commit, and says so (#121): the way last picked in its menu.
+    pub commit_then_push: bool,
     /// The proxy git uses for remotes over HTTPS and SSH, such as http://127.0.0.1:7890 (#66); None: git's own settings.
     pub network_proxy: Option<String>,
     /// The command new terminals in this computer's folders run, such as Git Bash (#92); None: the usual shell.
@@ -425,13 +562,27 @@ pub struct Settings {
     /// Plain folders the user added (not repositories themselves): the repositories in each are listed under it as
     /// a group (#32).
     pub groups: Vec<PathBuf>,
+    /// Repositories taken out of the list that are inside a project or a group still there: a refresh, which lists
+    /// what it finds in it, leaves these out (#121). Adding one again takes it off this list.
+    pub removed: Vec<PathBuf>,
     /// Projects and groups set aside below the sidebar's divider, as less used (#64), and whether they are folded away.
     pub inactive: Vec<PathBuf>,
     pub inactive_folded: bool,
-    /// The projects as a row of tabs along the top of the window rather than the list in the sidebar (#64).
-    pub project_tabs: bool,
+    /// Where the projects show: the sidebar's list, tabs (#64) or pictures at the left edge (#148).
+    pub project_place: ProjectPlace,
+    /// The projects as the user dragged them, or the one changed last first (#142).
+    pub project_order: ProjectOrder,
+    /// When each project last changed, in seconds since 1970, by its folder (`project_tree::key`), as the list goes by it
+    /// when it is ordered so: taken now and then from the projects themselves.
+    pub project_changes: BTreeMap<String, f64>,
     /// What stands for a commit's author in the Log and the Git graph (#82).
     pub author_avatars: AuthorAvatars,
+    /// What a double-click on a branch in the Git graph does (#131).
+    pub branch_double_click: BranchDoubleClick,
+    /// A system notification when a command that ran for a while in a terminal finishes in the background (#134).
+    pub notify_command_end: bool,
+    /// How each repository's branch list in the Git graph was last folded (#131), by the repository's folder.
+    pub branch_folds: HashMap<String, BranchFolds>,
     /// The window's place when it last closed.
     pub window: Option<WindowPlace>,
     pub recent_actions: Vec<String>,
@@ -505,8 +656,19 @@ fn values<'a>(groups: &'a [(String, Vec<String>)], key: &str) -> &'a [String] {
 }
 
 /// What a window of one folder's repositories never writes.
-const MAIN_WINDOW_KEYS: [&str; 9] =
-    ["project", "selectedProject", "collapsed", "group", "inactive", "inactiveFolded", "window", "terminalTab", "terminalTabsSaved"];
+const MAIN_WINDOW_KEYS: [&str; 11] = [
+    "project",
+    "selectedProject",
+    "collapsed",
+    "group",
+    "removed",
+    "inactive",
+    "inactiveFolded",
+    "window",
+    "terminalTab",
+    "terminalTabsSaved",
+    "projectChange",
+];
 
 /// A terminal tab to open again when DiffCode starts (#88): the project it belongs to (its folder; empty for a tab of
 /// the home folder), the folder it was opened in, and whether it was the one last used there. One divided into panes
@@ -580,6 +742,9 @@ impl Default for Settings {
             sidebar_visible: true,
             list_visible: true,
             viewer_visible: true,
+            graph_visible: false,
+            graph_folded: false,
+            tree_in_list: false,
             commit_box_height: 140.0,
             commit_box_width: 380.0,
             log_details_width: 460.0,
@@ -589,8 +754,10 @@ impl Default for Settings {
             log_details: LogDetails::All,
             branch_favorites: HashMap::new(),
             project_scripts: BTreeMap::new(),
+            global_scripts: Vec::new(),
             project_names: BTreeMap::new(),
             git_graph_maximized: false,
+            git_graph_branches: true,
             git_graph_branches_width: None,
             git_graph_details: true,
             git_graph_details_width: None,
@@ -599,6 +766,7 @@ impl Default for Settings {
             show_ignored_files: false,
             use_staging_area: false,
             confirm_commit_push: true,
+            commit_then_push: false,
             network_proxy: None,
             terminal_shell: None,
             tree_open_app: None,
@@ -606,12 +774,18 @@ impl Default for Settings {
             terminal_tabs: None,
             inactive: Vec::new(),
             inactive_folded: false,
-            project_tabs: false,
+            project_place: ProjectPlace::List,
+            project_order: ProjectOrder::Manual,
+            project_changes: BTreeMap::new(),
             author_avatars: AuthorAvatars::GitHub,
+            branch_double_click: BranchDoubleClick::Checkout,
+            notify_command_end: false,
+            branch_folds: HashMap::new(),
             projects: Vec::new(),
             selected_project: None,
             collapsed: Vec::new(),
             groups: Vec::new(),
+            removed: Vec::new(),
             window: None,
             recent_actions: Vec::new(),
             shortcuts: Vec::new(),
@@ -656,6 +830,10 @@ fn unescape_lines(text: &str) -> String {
     out
 }
 
+fn script_line(text: &str) -> Option<ProjectScript> {
+    text.split_once('\t').map(|(name, command)| ProjectScript::new(name, command))
+}
+
 fn encode_favorite_key(text: &str) -> String {
     text.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -681,6 +859,7 @@ impl Settings {
                 "project" => s.projects.push(PathBuf::from(v)),
                 "collapsed" => s.collapsed.push(PathBuf::from(v)),
                 "group" => s.groups.push(PathBuf::from(v)),
+                "removed" => s.removed.push(PathBuf::from(v)),
                 "inactive" => s.inactive.push(PathBuf::from(v)),
                 "recentAction" => s.recent_actions.push(v.to_string()),
                 "terminalTabsSaved" => {
@@ -695,6 +874,11 @@ impl Settings {
                     let (id, keys) = v.split_once(' ').unwrap_or((v, ""));
                     s.shortcuts.push((id.to_string(), keys.trim().to_string()));
                 }
+                _ if k.starts_with("branchFolds.") => {
+                    if let Some(repo) = decode_favorite_key(&k[12..]) {
+                        s.branch_folds.insert(repo, BranchFolds::from_line(v));
+                    }
+                }
                 _ if k.starts_with("branchFavorite.") => {
                     if let Some((repo, reference)) = k[15..].split_once('.') {
                         if let (Some(repo), Some(reference), Ok(choice)) = (decode_favorite_key(repo), decode_favorite_key(reference), v.parse::<bool>()) {
@@ -703,9 +887,15 @@ impl Settings {
                     }
                 }
                 // One line a script: its name, a tab, its command.
+                "globalScript" => s.global_scripts.extend(script_line(v)),
+                "projectChange" => {
+                    if let Some((time, project)) = v.split_once('\t').and_then(|(t, p)| Some((t.parse::<f64>().ok()?, p))) {
+                        s.project_changes.insert(project.to_string(), time);
+                    }
+                }
                 _ if k.starts_with("script.") => {
-                    if let (Some(project), Some((name, command))) = (decode_favorite_key(&k[7..]), v.split_once('\t')) {
-                        s.project_scripts.entry(project).or_default().push(ProjectScript::new(name, command));
+                    if let (Some(project), Some(script)) = (decode_favorite_key(&k[7..]), script_line(v)) {
+                        s.project_scripts.entry(project).or_default().push(script);
                     }
                 }
                 _ if k.starts_with("projectName.") => {
@@ -772,6 +962,9 @@ impl Settings {
         s.sidebar_visible = b("sidebarVisible").unwrap_or(true);
         s.list_visible = b("listVisible").unwrap_or(true);
         s.viewer_visible = b("viewerVisible").unwrap_or(true);
+        s.graph_visible = b("graphVisible").unwrap_or(false);
+        s.graph_folded = b("graphFolded").unwrap_or(false);
+        s.tree_in_list = b("treeInList").unwrap_or(false);
         if let Some(v) = f("commitBoxHeight") {
             s.commit_box_height = clamp(v, COMMIT_BOX_RANGE);
         }
@@ -786,6 +979,7 @@ impl Settings {
         s.log_message_height = f("logMessageHeight").map(|v| v.max(0.0));
         s.log_details = map.get("logDetails").and_then(|v| LogDetails::from_key(v)).unwrap_or(LogDetails::All);
         s.git_graph_maximized = b("gitGraphMaximized").unwrap_or(false);
+        s.git_graph_branches = b("gitGraphBranches").unwrap_or(true);
         s.git_graph_branches_width = f("gitGraphBranchesWidth").map(|v| v.max(0.0));
         s.git_graph_details = b("gitGraphDetails").unwrap_or(true);
         s.git_graph_details_width = f("gitGraphDetailsWidth").map(|v| v.max(0.0));
@@ -794,16 +988,22 @@ impl Settings {
         s.show_ignored_files = b("showIgnoredFiles").unwrap_or(false);
         s.use_staging_area = b("useStagingArea").unwrap_or(false);
         s.confirm_commit_push = b("confirmCommitPush").unwrap_or(true);
+        s.commit_then_push = b("commitThenPush").unwrap_or(false);
         s.network_proxy = name("networkProxy");
         s.terminal_shell = name("terminalShell");
         s.tree_open_app = name("treeOpenApp").map(PathBuf::from);
         s.prominent_scrollbars = b("prominentScrollbars").unwrap_or(false);
         s.show_minimap = b("showMinimap").unwrap_or(false);
+        s.notify_command_end = b("notifyCommandEnd").unwrap_or(false);
         s.scroll_into_next_file = b("scrollIntoNextFile").unwrap_or(false);
         s.terminal_visible = b("terminalVisible").unwrap_or(false);
         s.inactive_folded = b("inactiveFolded").unwrap_or(false);
-        s.project_tabs = b("projectTabs").unwrap_or(false);
+        // Before 0.54 there were only the list and the tabs.
+        let tabs = if b("projectTabs").unwrap_or(false) { ProjectPlace::Tabs } else { ProjectPlace::List };
+        s.project_place = map.get("projectPlace").and_then(|v| ProjectPlace::from_key(v)).unwrap_or(tabs);
+        s.project_order = map.get("projectOrder").and_then(|v| ProjectOrder::from_key(v)).unwrap_or(ProjectOrder::Manual);
         s.author_avatars = map.get("authorAvatars").and_then(|v| AuthorAvatars::from_key(v)).unwrap_or(AuthorAvatars::GitHub);
+        s.branch_double_click = map.get("branchDoubleClick").and_then(|v| BranchDoubleClick::from_key(v)).unwrap_or(BranchDoubleClick::Checkout);
         s.check_updates = b("checkUpdates").unwrap_or(true);
         s.skipped_update = map.get("skippedUpdate").filter(|v| !v.is_empty()).map(|v| v.to_string());
         if let Some(command) = name("editorCommand") {
@@ -912,6 +1112,9 @@ impl Settings {
         put("sidebarVisible", self.sidebar_visible.to_string());
         put("listVisible", self.list_visible.to_string());
         put("viewerVisible", self.viewer_visible.to_string());
+        put("graphVisible", self.graph_visible.to_string());
+        put("graphFolded", self.graph_folded.to_string());
+        put("treeInList", self.tree_in_list.to_string());
         put("commitBoxHeight", self.commit_box_height.to_string());
         put("commitBoxWidth", self.commit_box_width.to_string());
         put("logDetailsWidth", self.log_details_width.to_string());
@@ -930,15 +1133,22 @@ impl Settings {
                 put(&format!("branchFavorite.{}.{}", encode_favorite_key(repo), encode_favorite_key(reference)), choice.to_string());
             }
         }
+        for (repo, folds) in &self.branch_folds {
+            put(&format!("branchFolds.{}", encode_favorite_key(repo)), folds.to_line());
+        }
         for (project, scripts) in &self.project_scripts {
             for script in scripts {
                 put(&format!("script.{}", encode_favorite_key(project)), format!("{}\t{}", script.name, script.command));
             }
         }
+        for script in &self.global_scripts {
+            put("globalScript", format!("{}\t{}", script.name, script.command));
+        }
         for (project, name) in &self.project_names {
             put(&format!("projectName.{}", encode_favorite_key(project)), name.clone());
         }
         put("gitGraphMaximized", self.git_graph_maximized.to_string());
+        put("gitGraphBranches", self.git_graph_branches.to_string());
         if let Some(v) = self.git_graph_branches_width {
             put("gitGraphBranchesWidth", v.to_string());
         }
@@ -953,6 +1163,7 @@ impl Settings {
         put("showIgnoredFiles", self.show_ignored_files.to_string());
         put("useStagingArea", self.use_staging_area.to_string());
         put("confirmCommitPush", self.confirm_commit_push.to_string());
+        put("commitThenPush", self.commit_then_push.to_string());
         if let Some(p) = &self.network_proxy {
             put("networkProxy", p.clone());
         }
@@ -964,6 +1175,7 @@ impl Settings {
         }
         put("prominentScrollbars", self.prominent_scrollbars.to_string());
         put("showMinimap", self.show_minimap.to_string());
+        put("notifyCommandEnd", self.notify_command_end.to_string());
         put("scrollIntoNextFile", self.scroll_into_next_file.to_string());
         put("terminalVisible", self.terminal_visible.to_string());
         if let Some(tabs) = &self.terminal_tabs {
@@ -1017,12 +1229,21 @@ impl Settings {
         for p in &self.groups {
             put("group", p.display().to_string());
         }
+        for p in &self.removed {
+            put("removed", p.display().to_string());
+        }
         for p in &self.inactive {
             put("inactive", p.display().to_string());
         }
         put("inactiveFolded", self.inactive_folded.to_string());
-        put("projectTabs", self.project_tabs.to_string());
+        put("projectPlace", self.project_place.key().to_string());
+        put("projectTabs", (self.project_place == ProjectPlace::Tabs).to_string());
+        put("projectOrder", self.project_order.key().to_string());
+        for (project, time) in &self.project_changes {
+            put("projectChange", format!("{time}\t{project}"));
+        }
         put("authorAvatars", self.author_avatars.key().into());
+        put("branchDoubleClick", self.branch_double_click.key().into());
         for a in &self.recent_actions {
             put("recentAction", a.clone());
         }
@@ -1030,6 +1251,23 @@ impl Settings {
             put("shortcut", if keys.is_empty() { id.clone() } else { format!("{id} {keys}") });
         }
         out
+    }
+
+    /// The scripts every project has (#136) as the file has them now: another DiffCode window may have changed them since,
+    /// and saving a list made from the old ones would undo that.
+    pub fn read_global_scripts(&mut self) {
+        let Some(text) = self.file.as_ref().and_then(|file| std::fs::read_to_string(file).ok()) else { return };
+        let lines = text.trim_start_matches('\u{feff}').lines().filter_map(|line| line.split_once('='));
+        self.global_scripts = lines.filter(|(k, _)| k.trim() == "globalScript").filter_map(|(_, v)| script_line(v.trim())).collect();
+        let read = grouped(self.lines());
+        let mut written = self.written.0.borrow_mut();
+        written.retain(|(k, _)| k != "globalScript");
+        written.extend(read.into_iter().filter(|(k, _)| k == "globalScript"));
+    }
+
+    /// The lengths the window is laid out by. Folded, the docked graph is as low as it goes: its toolbar.
+    pub fn layout_sizes(&self) -> Sizes {
+        Sizes { graph_height: if self.graph_folded { 0.0 } else { self.sizes.graph_height }, ..self.sizes }
     }
 
     /// Writes what changed since this program last read or wrote the file, over what the file holds now: several
@@ -1117,6 +1355,35 @@ mod tests {
     }
 
     #[test]
+    fn the_scripts_of_every_project_are_kept_once_and_the_others_stay_with_their_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.ini");
+        // As written before there were scripts for every project: they are the project's still.
+        std::fs::write(&file, format!("script.{}=Dev\tnpm run dev\n", encode_favorite_key("/w/shop"))).unwrap();
+        let script = ProjectScript::new;
+        let mut s = Settings::load(&file);
+        assert_eq!((s.global_scripts.len(), &s.project_scripts["/w/shop"]), (0, &vec![script("Dev", "npm run dev")]));
+        s.global_scripts = vec![script("拉取", "git pull --rebase --autostash=1"), script("A", "a")];
+        s.save();
+        let mut other = Settings::load(&file);
+        assert_eq!((&other.global_scripts, &other.project_scripts), (&s.global_scripts, &s.project_scripts));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().matches("globalScript=").count(), 2);
+
+        // Another window's change is read before this one's is made.
+        other.global_scripts.push(script("B", "b"));
+        other.save();
+        s.read_global_scripts();
+        assert_eq!(s.global_scripts, other.global_scripts);
+        s.global_scripts.remove(0);
+        s.save();
+        other.read_global_scripts();
+        assert_eq!(other.global_scripts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        s.global_scripts.clear();
+        s.save();
+        assert!(Settings::load(&file).global_scripts.is_empty() && !Settings::load(&file).project_scripts.is_empty());
+    }
+
+    #[test]
     fn favorites_round_trip_per_repository_and_preserve_explicit_false() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.ini");
@@ -1136,6 +1403,32 @@ mod tests {
         let merged = Settings::load(&file);
         assert!(merged.branch_favorites["other"]["refs/tags/v1"]);
         assert!(merged.branch_favorites[&repo]["refs/heads/main"]);
+    }
+
+    #[test]
+    fn branch_folds_and_the_branch_double_click_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.ini");
+        let mut s = Settings::load(&file);
+        assert_eq!(s.branch_double_click, BranchDoubleClick::Checkout);
+        assert!(s.branch_folds.is_empty());
+        s.branch_double_click = BranchDoubleClick::Compare;
+        let shop = BranchFolds { closed_sections: vec!["local".into(), "tags".into()], open_folders: vec!["remote:origin/release".into(), "local:feature".into()] };
+        s.branch_folds.insert("/w/项目 = shop".into(), shop.clone());
+        // Everything open and nothing kept closed is something kept too: not the first look.
+        s.branch_folds.insert("ssh://me@host/srv/app".into(), BranchFolds::default());
+        s.save();
+        let t = Settings::load(&file);
+        assert_eq!(t.branch_double_click, BranchDoubleClick::Compare);
+        let mut kept = t.branch_folds["/w/项目 = shop"].clone();
+        kept.closed_sections.sort();
+        kept.open_folders.sort();
+        let mut want = shop;
+        want.open_folders.sort();
+        assert_eq!(kept, want);
+        assert_eq!(t.branch_folds["ssh://me@host/srv/app"], BranchFolds::default());
+        std::fs::write(&file, "branchDoubleClick=twice\n").unwrap();
+        assert_eq!(Settings::load(&file).branch_double_click, BranchDoubleClick::Checkout);
     }
 
     #[test]
@@ -1162,6 +1455,7 @@ mod tests {
         assert_eq!(s.log_details, LogDetails::All);
         s.log_details = LogDetails::Files;
         s.git_graph_maximized = true;
+        s.git_graph_branches = false;
         s.git_graph_branches_width = Some(312.0);
         s.git_graph_details = false;
         s.git_graph_details_width = Some(280.0);
@@ -1312,12 +1606,20 @@ mod tests {
         let file = dir.path().join("settings.ini");
         let mut s = Settings::load(&file);
         assert!(s.sidebar_visible && s.list_visible && s.viewer_visible);
+        // Until they are asked for (#165, #167).
+        assert!(!s.graph_visible && !s.graph_folded && !s.tree_in_list);
         s.viewer_visible = false;
+        (s.graph_visible, s.tree_in_list) = (true, true);
+        s.sizes.graph_height = 420.0;
         s.sizes.terminal_width = 520.0;
         s.sizes.sidebar_width = 9000.0;
         s.save();
-        let back = Settings::load(&file);
+        let mut back = Settings::load(&file);
         assert!(!back.viewer_visible);
+        assert!(back.graph_visible && !back.graph_folded && back.tree_in_list);
+        assert_eq!(back.layout_sizes().graph_height, 420.0);
+        back.graph_folded = true;
+        assert_eq!((back.layout_sizes().graph_height, back.sizes.graph_height), (0.0, 420.0));
         assert_eq!(back.sizes.terminal_width, 520.0);
         assert_eq!(back.sizes.sidebar_width, SizeKey::SidebarWidth.range().1);
         assert_eq!(back.sizes.list_width, SizeKey::ListWidth.default_value());

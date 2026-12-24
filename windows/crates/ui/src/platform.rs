@@ -96,6 +96,16 @@ pub struct FileKind {
     pub extension: String,
 }
 
+/// A system notification: a command finished in a terminal while DiffCode was in the background (#134).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub title: String,
+    pub body: String,
+    /// The terminal it is about, and that one's project: what a click shows.
+    pub terminal: u64,
+    pub project: Option<u64>,
+}
+
 pub trait Platform {
     fn clipboard(&mut self) -> &mut dyn Clipboard;
     /// The system's folder picker; `None` when cancelled.
@@ -141,6 +151,18 @@ pub trait Platform {
             let _ = std::process::Command::new(exe).arg(folder).spawn();
         }
     }
+    /// Opens a DiffCode window that compares two texts (#135): DiffCode started again, as for a folder.
+    fn open_text_comparison(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg(crate::app::text_comparison::ARGUMENT).spawn();
+        }
+    }
+    /// Opens a DiffCode window that compares two folders (#146).
+    fn open_folder_comparison(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg(crate::app::folder_comparison::ARGUMENT).spawn();
+        }
+    }
     fn open_url(&mut self, url: &str);
     /// Shows the file selected in the file manager.
     fn reveal(&mut self, path: &Path);
@@ -160,6 +182,11 @@ pub trait Platform {
     }
     /// Draws the user's eye to the window when it is behind others (the taskbar button flashes).
     fn request_attention(&mut self) {}
+    /// Shows a system notification, unless a DiffCode window is in front; a click brings the window forward and comes
+    /// back through `Program::note_clicked`. Nothing where the system shows none.
+    fn notify(&mut self, note: &Note) {
+        let _ = note;
+    }
     /// The window has no system title bar: the interface draws the caption buttons in its top bar and marks where
     /// the window is dragged from.
     fn caption_buttons(&self) -> bool {
@@ -239,6 +266,57 @@ pub trait Program {
     /// Another DiffCode, started with these folders, handed them to this window: add them as projects (#27).
     fn open_folders(&mut self, folders: Vec<PathBuf>) {
         let _ = folders;
+    }
+    /// A notification was clicked, and the window has come forward.
+    fn note_clicked(&mut self, note: &Note) {
+        let _ = note;
+    }
+    /// For systems that draw no frames of a window out of sight: called every few seconds from when the window lost the
+    /// keyboard, until it says that nothing is left to wait for.
+    fn background(&mut self, platform: &mut dyn Platform) -> bool {
+        let _ = platform;
+        false
+    }
+}
+
+/// The system for tests: the program in the foreground of every shell, as it would be told, and what was posted.
+#[cfg(test)]
+pub mod desk {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Desk {
+        pub running: Option<String>,
+        pub notes: Vec<Note>,
+    }
+
+    impl Clipboard for Desk {
+        fn get(&mut self) -> Option<String> {
+            None
+        }
+        fn set(&mut self, _: &str) {}
+    }
+
+    impl Platform for Desk {
+        fn clipboard(&mut self) -> &mut dyn Clipboard {
+            self
+        }
+        fn pick_folder(&mut self, _: &str) -> Option<PathBuf> {
+            None
+        }
+        fn open_url(&mut self, _: &str) {}
+        fn reveal(&mut self, _: &Path) {}
+        fn waker(&self) -> Waker {
+            Arc::new(|| {})
+        }
+        fn set_title(&mut self, _: &str) {}
+        fn quit(&mut self) {}
+        fn foreground_process(&self, _: u32) -> Option<String> {
+            self.running.clone()
+        }
+        fn notify(&mut self, note: &Note) {
+            self.notes.push(note.clone());
+        }
     }
 }
 

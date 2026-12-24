@@ -9,6 +9,7 @@ pub mod annotation_menu;
 pub mod auto_fetch;
 pub mod branch_actions;
 pub mod change_tree;
+pub mod command_watch;
 pub mod commands;
 pub mod commit_actions;
 pub mod dialog;
@@ -24,14 +25,21 @@ pub mod jobs;
 pub mod keymap;
 pub mod launch;
 pub mod layout_actions;
+pub mod line_endings;
+pub mod listing;
 pub mod partial;
+pub mod patch_actions;
+pub mod polling;
 pub mod project;
 pub mod project_names;
+pub mod project_order;
+pub mod project_folding;
 pub mod project_picks;
 pub mod project_scripts;
 pub mod project_tabs;
 pub mod project_tree;
 pub mod push_review;
+pub mod push_targets;
 pub mod ref_actions;
 pub mod remote_actions;
 pub mod search;
@@ -41,12 +49,14 @@ pub mod stash_actions;
 pub mod staging_actions;
 pub mod worktrees;
 pub mod terminal;
+pub mod folder_comparison;
+pub mod text_comparison;
 pub mod themes;
 pub mod update;
 pub mod viewer;
 pub mod viewer_tabs;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,7 +65,7 @@ use change_tree::ChangeRow;
 use dialog::DialogRequest;
 use file_tree::TreeRow;
 use jobs::Jobs;
-use project::{Project, ProjectEvent, ProjectId, ProjectTab};
+use project::{Project, ProjectEvent, ProjectId, ProjectTab, WorktreesStamp};
 use settings::{Appearance, Settings};
 use viewer::{Viewer, ViewerEvent};
 
@@ -131,6 +141,10 @@ pub mod ids {
     pub fn project_search() -> Id {
         Id::new("project-search")
     }
+    /// The projects' list in the sidebar (#132): arrows, Enter, and typing to search.
+    pub fn projects() -> Id {
+        Id::new("projects-list")
+    }
     /// The query field of whichever popup is open.
     pub fn popup_field() -> Id {
         Id::new("popup-field")
@@ -144,6 +158,24 @@ pub mod ids {
     }
     pub fn graph_branches() -> Id {
         Id::new("git-graph-branches")
+    }
+    /// The files of the commit picked in the graph, and its message, which is read only.
+    pub fn graph_files() -> Id {
+        Id::new("graph-details-files")
+    }
+    pub fn graph_message() -> Id {
+        Id::new("graph-details-text")
+    }
+    /// The filter over the graph's branches, and the search box over its commits (#78).
+    pub fn graph_filter() -> Id {
+        Id::new("graph-branch-filter")
+    }
+    pub fn graph_search() -> Id {
+        Id::new("graph-search")
+    }
+    /// Whether the keyboard is in the Git graph, with it at `id`.
+    pub fn is_graph(id: Id) -> bool {
+        [graph(), graph_branches(), graph_files(), graph_message(), graph_filter(), graph_search()].contains(&id)
     }
     pub fn dialog() -> Id {
         Id::new("dialog")
@@ -248,6 +280,10 @@ pub enum PlatformRequest {
     OpenFolder(PathBuf),
     /// A folder's repositories in a window of their own.
     NewWindow(PathBuf),
+    /// Two texts to compare, in a window of their own (#135).
+    NewTextComparison,
+    /// A window that compares two folders (#146).
+    NewFolderComparison,
     OpenUrl(String),
     Reveal(PathBuf),
     Copy(String),
@@ -295,8 +331,10 @@ pub struct App {
     /// The message under each group's list, by its folder's key.
     pub group_messages: HashMap<String, crate::text_field::TextField>,
     pub is_group_committing: bool,
-    /// The AI command writing a commit message (#35), while it runs.
-    pub message_generation: Option<ai_actions::MessageGeneration>,
+    /// The AI writing commit messages (#35), while it runs: one for every box that asked (#161).
+    pub message_generations: Vec<ai_actions::MessageGeneration>,
+    /// What the AI's runs have to ask or to report, each with its run, until nothing else is asked (#161).
+    waiting_questions: VecDeque<(u64, AppCallback)>,
     /// Commits' whole messages, for their cards (#55); None while one is read.
     pub commit_messages: HashMap<String, Option<String>>,
     next_project_id: ProjectId,
@@ -313,6 +351,10 @@ pub struct App {
     pub list_visible: bool,
     /// The viewer's own switch (#43): hidden, the other parts share its room.
     pub viewer_visible: bool,
+    /// The Git graph is docked over the list and the viewer (#165).
+    pub graph_visible: bool,
+    /// The project the docked graph was read for; None while it is not open.
+    pub(crate) docked_graph: Option<ProjectId>,
     /// The floor plans dropped from the switches' last button, under that button (#43).
     pub layout_picker: Option<crate::geom::Rect>,
     pub toast: Option<Toast>,
@@ -336,6 +378,8 @@ pub struct App {
     pub tree_drag: Option<file_tree::TreeDrag>,
     /// The projects as tabs along the top (#64): the row's state.
     pub tabs: project_tabs::TabsState,
+    /// This window compares two folders (#146), and has no projects; None for every other.
+    pub folders: Option<folder_comparison::Folders>,
     /// The row of files open above the viewer (#120).
     pub viewer_strip: viewer_tabs::StripState,
     /// The height of that row this frame (0 without it).
@@ -363,6 +407,8 @@ pub struct App {
     pub quick_open: search::QuickOpen,
     pub find_in_path: search::FindInPath,
     pub git_graph: git_graph::GitGraph,
+    /// The branches of the projects whose graph was open before, the last one at the end (#162).
+    read_branches: Vec<(ProjectId, git_graph::ReadBranches)>,
     pub terminals: terminal::Terminals,
     /// Where each project's branch label sits in the sidebar, for the Git graph to hang from.
     pub branch_label_anchors: HashMap<ProjectId, Point>,
@@ -408,16 +454,24 @@ pub struct App {
     pub log_search_at: Option<(ProjectId, Instant)>,
     /// What the sidebar's projects are searched for; None while there is no search field.
     pub project_search: Option<crate::text_field::TextField>,
+    /// What was folded during the search (#132), by key: it goes with the search, the list's own folding stays.
+    pub search_collapsed: Vec<String>,
+    /// The search was opened by typing in the projects' list, so Escape takes the keyboard back there.
+    pub project_search_from_list: bool,
     /// Bring the selected project into sight in the sidebar's list (once a search ends).
     pub reveal_selected_project: bool,
     /// A project or group being dragged in the sidebar's list (#64), once it has moved.
     pub project_drag: Option<ProjectDrag>,
+    /// The projects' order is about to be read again (#142).
+    reorder: Option<project_order::Reorder>,
     /// Several rows of the list picked at once, to remove them together (#121).
     pub project_picks: project_picks::ProjectPicks,
     /// The system's language is Chinese (for the Language setting's System choice).
     pub system_chinese: bool,
     /// The window has the keyboard (a bell elsewhere flashes the taskbar).
     pub window_active: bool,
+    /// Notifications of finished commands on their way to the system (#134).
+    pub notes: Vec<crate::platform::Note>,
     /// The quit under way is a restart: DiffCode opens again once it has closed.
     pub restarting: bool,
     /// This window lists one folder's repositories alone (#27).
@@ -441,6 +495,7 @@ impl App {
         viewer.canvas.set_split(settings.diff_split.unwrap_or(0.5));
         let themes = themes::Themes::load(&settings.light_scheme, &settings.dark_scheme, settings.themes_dir().as_deref());
         let (sidebar_visible, list_visible, viewer_visible) = (settings.sidebar_visible, settings.list_visible, settings.viewer_visible);
+        let graph_visible = settings.graph_visible;
         App {
             settings,
             themes,
@@ -454,7 +509,8 @@ impl App {
             group_filter: Default::default(),
             group_messages: HashMap::new(),
             is_group_committing: false,
-            message_generation: None,
+            message_generations: Vec::new(),
+            waiting_questions: VecDeque::new(),
             next_project_id: 1,
             awaited_selection: None,
             jobs: Jobs::default(),
@@ -465,6 +521,8 @@ impl App {
             sidebar_visible,
             list_visible,
             viewer_visible,
+            graph_visible,
+            docked_graph: None,
             layout_picker: None,
             toast: None,
             dialog: None,
@@ -481,6 +539,7 @@ impl App {
             focus_request: None,
             tree_drag: None,
             tabs: Default::default(),
+            folders: None,
             viewer_strip: Default::default(),
             tabs_height: 0.0,
             focus: None,
@@ -499,6 +558,7 @@ impl App {
             quick_open: Default::default(),
             find_in_path: Default::default(),
             git_graph: Default::default(),
+            read_branches: Vec::new(),
             terminals: Default::default(),
             branch_label_anchors: HashMap::new(),
             last_shift: None,
@@ -522,13 +582,17 @@ impl App {
             icon_thumbnailer: None,
             log_search_at: None,
             project_search: None,
+            search_collapsed: Vec::new(),
+            project_search_from_list: false,
             reveal_selected_project: false,
             project_drag: None,
+            reorder: None,
             project_picks: Default::default(),
             system_chinese: false,
             single: None,
             pending_folders: Vec::new(),
             window_active: true,
+            notes: Vec::new(),
             restarting: false,
         }
     }
@@ -578,6 +642,15 @@ impl App {
         self.jobs.set_waker(waker.clone());
         self.terminals.set_waker(waker.clone());
         self.viewer.jobs.set_waker(waker);
+        if self.compares_texts() {
+            // Two texts and nothing else: no projects, terminals or update checks.
+            self.start_text_comparison();
+            return;
+        }
+        if self.folders.is_some() {
+            self.start_folder_comparison();
+            return;
+        }
         // A window of one folder lists its repositories alone, and none of the project list; no more of them than a
         // folder adds (#113), saying so when there were more.
         let (listed, cut) = match &self.single {
@@ -608,6 +681,7 @@ impl App {
         for p in self.projects.iter_mut().filter(|p| Some(p.id) != selected) {
             p.refresh();
         }
+        self.reorder_projects(Duration::ZERO, Duration::from_secs(5));
         self.sync_viewer();
         // Without Git a project here has nothing to show: the panels make way for how to get it. One inside WSL has its
         // distro's git, and shows (#112).
@@ -671,7 +745,7 @@ impl App {
         };
         let mut added = 0;
         for root in found {
-            if self.projects.iter().any(|p| same_path(&p.url, &root)) {
+            if self.projects.iter().any(|p| same_path(&p.url, &root)) || self.was_removed(&root) {
                 continue;
             }
             let inner = self.install(root);
@@ -707,7 +781,19 @@ impl App {
         }
     }
 
+    /// Whether the user took the repository out of the list: what looks for repositories leaves it out (#121).
+    fn was_removed(&self, url: &Path) -> bool {
+        self.settings.removed.iter().any(|r| same_path(r, url))
+    }
+
+    /// The folder was asked for: what is in it is listed again, taken out before or not.
+    fn list_again(&mut self, folder: &Path) {
+        let inside = project_tree::key(folder) + "/";
+        self.settings.removed.retain(|r| !project_tree::key(r).starts_with(&inside));
+    }
+
     fn install(&mut self, url: PathBuf) -> ProjectId {
+        self.settings.removed.retain(|r| !same_path(r, &url));
         let id = self.next_project_id;
         self.next_project_id += 1;
         let mut project = Project::new(id, url);
@@ -716,6 +802,7 @@ impl App {
         }
         project.shows_ignored = self.settings.show_ignored_files;
         project.uses_staging_area = self.settings.use_staging_area;
+        project.tracks_last_change = !self.orders_projects_by_hand();
         self.apply_display_name(&mut project);
         project.start_watching();
         self.projects.push(project);
@@ -724,7 +811,7 @@ impl App {
 
     pub fn persist_projects(&mut self) {
         // A window of one folder's repositories leaves the list alone: what is added there is for that window.
-        if self.single.is_some() {
+        if !self.is_main_window() {
             return;
         }
         // Work trees listed by git are not the user's list: they come back from git.
@@ -737,6 +824,11 @@ impl App {
             listed.iter().any(|k| k.starts_with(&folder))
         });
         listed.extend(self.group_keys());
+        // With the folder it was found in gone too, nothing would bring it back.
+        self.settings.removed.retain(|r| {
+            let key = project_tree::key(r);
+            listed.iter().any(|k| key.starts_with(&(k.clone() + "/")))
+        });
         // Only what is still listed, so the setting does not grow with every folder ever collapsed.
         self.settings.collapsed.retain(|c| listed.contains(&project_tree::key(c)));
         self.settings.inactive.retain(|c| listed.contains(&project_tree::key(c)));
@@ -746,24 +838,17 @@ impl App {
     /// Runs what finished in the background and what models asked for. Returns when something next wants to run.
     fn tick(&mut self) -> Option<Instant> {
         Jobs::run(self, |a| &mut a.jobs);
+        self.ask_next();
         self.tick_updates();
         let mut next = self.viewer.tick();
         let visible = self.window_visible;
-        let selected = self.selected;
         for p in &mut self.projects {
-            // How often a repository that cannot be watched (inside WSL, or on another computer) is looked at: the one on
-            // screen often enough to follow an agent at work, the others for their counts in the list. One on another
-            // computer a little less often: each look is a few round trips over the network.
-            let remote = crate::core::ssh::is_remote(&p.url);
-            let poll_every = Duration::from_secs(match (Some(p.id) == selected, remote) {
-                (true, false) => 2,
-                (false, false) => 10,
-                (true, true) => 5,
-                (false, true) => 15,
-            });
-            if let Some(t) = p.tick(visible, poll_every) {
+            if let Some(t) = p.tick(visible) {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
+        }
+        if let Some(t) = visible.then(|| self.poll_repositories()).flatten() {
+            next = Some(next.map_or(t, |n| n.min(t)));
         }
         if let Some(t) = self.tick_auto_fetch(visible, Instant::now()) {
             next = Some(next.map_or(t, |n| n.min(t)));
@@ -820,11 +905,14 @@ impl App {
     fn viewer_event(&mut self, event: ViewerEvent) {
         match event {
             ViewerEvent::Toast(text) => self.show_toast(text),
+            // Comparing two texts, there is nowhere to go back to.
+            ViewerEvent::Exit if self.compares_texts() => {}
             ViewerEvent::Exit => {
                 // Escape returns to wherever the file was picked: the tree, the commit's file list in Log, else the
                 // changes list.
                 let (browsing, log) = self.current_project().map_or((false, false), |p| (p.browsed_path.is_some(), p.tab == ProjectTab::Log));
-                if browsing && self.sidebar_visible {
+                let in_tree = browsing || self.selected.is_some_and(|id| self.shows_files_tab(id));
+                if in_tree && self.tree_shows() {
                     self.focus_tree();
                 } else if log && self.list_visible {
                     self.focus_request = Some(ids::log_files());
@@ -953,6 +1041,7 @@ impl App {
     pub fn add_projects(&mut self, paths: Vec<PathBuf>) {
         let depth = self.settings.scan_depth as usize;
         let (folders, file) = dropped_paths(paths);
+        let removed = self.settings.removed.clone();
         self.jobs.spawn(
             move || {
                 let mut roots = Vec::new();
@@ -981,7 +1070,10 @@ impl App {
                 let file = file.and_then(|file| {
                     let place = git::file_in_repository(&file);
                     match &place {
-                        Some((root, _)) => roots.extend(git::repositories_for(root, depth)),
+                        // Those in it that were taken out of the list stay out: it is the file that was asked for.
+                        Some((root, _)) => roots.extend(
+                            git::repositories_for(root, depth).into_iter().filter(|r| same_path(r, root) || !removed.iter().any(|out| same_path(out, r))),
+                        ),
                         None => {
                             if let Some(reason) = file.parent().and_then(|folder| git::refusal(folder, &[])) {
                                 rejected += 1;
@@ -1017,8 +1109,14 @@ impl App {
                     }
                     landed = landed.or(Some(id));
                 }
-                // A work tree just added goes under its repository now, not at that one's next look.
-                let mains: Vec<ProjectId> = app.projects.iter().filter(|p| p.worktree_of.is_none()).map(|p| p.id).collect();
+                // A work tree just added goes under its repository now, not at that one's next look. All are on this
+                // computer: no other is asked.
+                let mains: Vec<ProjectId> = app
+                    .projects
+                    .iter()
+                    .filter(|p| p.worktree_of.is_none() && !crate::core::ssh::is_remote(&p.url))
+                    .map(|p| p.id)
+                    .collect();
                 for main in mains {
                     app.sync_worktrees(main, true);
                 }
@@ -1120,6 +1218,7 @@ impl App {
             // On another computer (#13): asked for now, so a login that failed is tried again.
             crate::core::ssh::retry(&at.target);
             p.refresh();
+            self.sync_worktrees(id, true);
             self.look_inside(vec![id]);
             return;
         }
@@ -1167,9 +1266,14 @@ impl App {
             p.stop_watching();
         }
         self.remove_terminals_for(id);
+        self.stop_generating_message(&ai_actions::MessageTarget::Project(id));
         // Its name in DiffCode goes with it (#127); a window of one folder's repositories leaves the user's names alone.
         if let Some(url) = self.project(id).map(|p| p.url.clone()).filter(|_| self.single.is_none()) {
             self.settings.project_names.remove(&project_tree::key(&url));
+        }
+        if let Some(p) = self.project(id).filter(|p| !p.is_derived) {
+            let url = p.url.clone();
+            self.settings.removed.push(url);
         }
         self.projects.retain(|p| p.id != id);
         if self.selected == Some(id) {
@@ -1209,44 +1313,69 @@ impl App {
         }
     }
 
-    /// Looks at the repository's work trees again when the folder git keeps them in has changed (or `force`), and
-    /// lists them under it: new ones appear, removed ones go. Nothing is created, removed or switched in git.
+    /// Looks at the repository's work trees again when what git keeps of them has changed (or `force`), and lists them
+    /// under it: new ones appear, removed ones go. Nothing is created, removed or switched in git.
     pub fn sync_worktrees(&mut self, id: ProjectId, force: bool) {
         let Some(main) = self.project(id) else { return };
-        // A repository on another computer (#13) is listed alone.
-        if main.worktree_of.is_some() || crate::core::ssh::is_remote(&main.url) {
+        if main.worktree_of.is_some() {
             return;
         }
         let Some(git_directory) = main.git_directory().map(Path::to_path_buf) else { return };
         let url = main.url.clone();
-        let seen = main.worktrees_stamp;
-        // Work trees whose folder was deleted without telling git: the folder is the truth.
-        let gone: Vec<ProjectId> =
-            self.projects.iter().filter(|p| p.is_derived && p.worktree_of == Some(id) && !p.url.is_dir()).map(|p| p.id).collect();
-        for worktree in gone {
-            self.remove_project(worktree);
-        }
-        let stamp = std::fs::metadata(git_directory.join("worktrees")).and_then(|m| m.modified()).ok();
-        if !force && seen == Some(stamp) {
+        let seen = main.worktrees_stamp.clone();
+        let remote = crate::core::ssh::is_remote(&url);
+        let stamp = if remote {
+            // On another computer (#166) the look at its status found them, their folders too.
+            let Some(found) = main.status.worktrees.clone() else { return };
+            WorktreesStamp::Listed(found)
+        } else {
+            // Work trees whose folder was deleted without telling git: the folder is the truth.
+            let gone: Vec<ProjectId> =
+                self.projects.iter().filter(|p| p.is_derived && p.worktree_of == Some(id) && !p.url.is_dir()).map(|p| p.id).collect();
+            for worktree in gone {
+                self.remove_project(worktree);
+            }
+            WorktreesStamp::Folder(std::fs::metadata(git_directory.join("worktrees")).and_then(|m| m.modified()).ok())
+        };
+        if !force && seen.as_ref() == Some(&stamp) {
             return;
         }
+        // Never had any, and has none: nothing to ask git. A linked one added there on its own (git keeps it in its
+        // repository's `worktrees`) is asked for once: that repository may be listed.
+        let alone = stamp.is_none() && !self.projects.iter().any(|p| p.worktree_of == Some(id));
+        let linked = remote && seen.is_none() && git_directory.parent().is_some_and(|p| p.ends_with("worktrees"));
         if let Some(p) = self.project_mut(id) {
             p.worktrees_stamp = Some(stamp);
         }
-        // Never had any, and has none: nothing to ask git.
-        if stamp.is_none() && !self.projects.iter().any(|p| p.worktree_of == Some(id)) {
+        if alone && !linked {
             return;
         }
         self.jobs.spawn(
             move || git::worktrees(&url),
             move |app: &mut App, list: Vec<git::Worktree>| {
-                // Only the main work tree lists the others: opened alone, a linked one stays alone.
-                let Some(main) = app.project(id) else { return };
-                if !list.first().is_some_and(|first| same_path(&first.path, &main.url)) {
+                let Some(main) = app.project_mut(id) else { return };
+                let Some(first) = list.first() else {
+                    // The connection dropped: asked again after the next look.
+                    if remote {
+                        main.worktrees_stamp = None;
+                    }
+                    return;
+                };
+                // Only the main work tree lists the others: opened alone, a linked one stays alone, or goes under its
+                // repository when that is listed.
+                if !same_path(&first.path, &main.url) {
+                    let owner = app.projects.iter().find(|p| p.worktree_of.is_none() && same_path(&p.url, &first.path)).map(|p| p.id);
+                    if let Some(p) = app.project_mut(id).filter(|_| remote && owner.is_some()) {
+                        p.worktree_of = owner;
+                    }
                     return;
                 }
-                let wanted: Vec<PathBuf> =
-                    list.iter().skip(1).filter(|w| !w.is_bare && !w.is_prunable && w.path.is_dir()).map(|w| w.path.clone()).collect();
+                let wanted: Vec<PathBuf> = list
+                    .iter()
+                    .skip(1)
+                    .filter(|w| !w.is_bare && !w.is_prunable && (remote || w.path.is_dir()))
+                    .map(|w| w.path.clone())
+                    .collect();
                 let stale: Vec<(ProjectId, bool)> = app
                     .projects
                     .iter()
@@ -1291,6 +1420,7 @@ impl App {
         }
         project.shows_ignored = self.settings.show_ignored_files;
         project.uses_staging_area = self.settings.use_staging_area;
+        project.tracks_last_change = !self.orders_projects_by_hand();
         project.worktree_of = Some(owner);
         project.is_derived = true;
         self.apply_display_name(&mut project);
@@ -1322,7 +1452,7 @@ impl App {
 
     /// The sidebar's rows: a repository inside another one listed sits under it.
     pub fn project_rows(&self) -> Vec<project_tree::Row> {
-        project_tree::rows(&self.project_keys(), &self.project_owners(), &self.collapsed_keys())
+        project_tree::rows_in(&self.project_keys(), &self.project_owners(), &self.collapsed_keys(), self.project_reading_order().as_deref())
     }
 
     /// The projects a search for `query` finds (indices): those whose name has it. A repository inside another one
@@ -1355,9 +1485,10 @@ impl App {
             .collect()
     }
 
-    /// The sidebar's rows while searching: the projects `found`, and those above them.
-    pub fn project_rows_matching(&self, found: &HashSet<usize>) -> Vec<project_tree::Row> {
-        project_tree::rows_matching(&self.project_keys(), &self.project_owners(), |i| found.contains(&i))
+    /// The sidebar's rows while searching: the projects `found`, and those above them; folded as `collapsed`.
+    pub fn project_rows_matching(&self, found: &HashSet<usize>, collapsed: &[String]) -> Vec<project_tree::Row> {
+        let order = self.project_reading_order();
+        project_tree::rows_matching(&self.project_keys(), &self.project_owners(), |i| found.contains(&i), collapsed, order.as_deref())
     }
 
     // Groups (#32).
@@ -1371,9 +1502,14 @@ impl App {
         project_tree::lines(&self.project_rows(), &self.project_keys(), &self.group_keys(), &self.collapsed_keys())
     }
 
-    /// The sidebar's lines while searching: the projects `found`, those above them, and their groups.
+    /// The sidebar's lines while searching: the projects `found`, those above them, and their groups; folded as the
+    /// search has folded them (#132), the list's own folding aside.
     pub fn project_lines_matching(&self, found: &HashSet<usize>) -> Vec<project_tree::Line> {
-        project_tree::lines(&self.project_rows_matching(found), &self.project_keys(), &self.group_keys(), &[])
+        self.project_lines_matching_folded(found, &self.search_collapsed)
+    }
+
+    pub fn project_lines_matching_folded(&self, found: &HashSet<usize>, collapsed: &[String]) -> Vec<project_tree::Line> {
+        project_tree::lines(&self.project_rows_matching(found, collapsed), &self.project_keys(), &self.group_keys(), collapsed)
     }
 
     // Less used, below the divider (#64).
@@ -1492,11 +1628,20 @@ impl App {
     }
 
     pub fn is_group_collapsed(&self, folder: &Path) -> bool {
-        self.collapsed_keys().contains(&project_tree::key(folder))
+        self.is_key_collapsed(&project_tree::key(folder))
     }
 
     pub fn toggle_group_collapsed(&mut self, folder: PathBuf) {
         let key = project_tree::key(&folder);
+        // During a search, only for the search (#132).
+        if self.is_searching_projects() {
+            if !self.search_collapsed.contains(&key) {
+                self.search_collapsed.push(key);
+            } else {
+                self.search_collapsed.retain(|k| *k != key);
+            }
+            return;
+        }
         if self.is_group_collapsed(&folder) {
             self.settings.collapsed.retain(|c| project_tree::key(c) != key);
         } else {
@@ -1519,7 +1664,7 @@ impl App {
             move |app: &mut App, found: Vec<PathBuf>| {
                 let mut added = 0;
                 for root in found {
-                    if app.projects.iter().any(|p| same_path(&p.url, &root)) {
+                    if app.projects.iter().any(|p| same_path(&p.url, &root)) || app.was_removed(&root) {
                         continue;
                     }
                     let id = app.install(root);
@@ -1544,6 +1689,7 @@ impl App {
     /// The repositories stay, each on its own in the list; only the group goes.
     pub fn ungroup(&mut self, folder: PathBuf) {
         let key = project_tree::key(&folder);
+        self.stop_generating_message(&ai_actions::MessageTarget::Group(folder));
         if self.selected_group.as_ref().is_some_and(|g| project_tree::key(g) == key) {
             self.selected_group = None;
         }
@@ -1594,8 +1740,15 @@ impl App {
         if query.is_empty() {
             return Vec::new();
         }
+        // Not those folded away during the search (#132).
         let found = self.project_matches(&query);
-        self.project_rows_matching(&found).into_iter().filter(|r| found.contains(&r.index)).map(|r| self.projects[r.index].id).collect()
+        self.project_lines_matching(&found)
+            .into_iter()
+            .filter_map(|line| match line {
+                project_tree::Line::Project(r) if found.contains(&r.index) => Some(self.projects[r.index].id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Up or Down in the sidebar's search field: the project found above or below the selected one.
@@ -1619,21 +1772,40 @@ impl App {
         let Some(first) = found.first().copied() else { return };
         let id = self.selected.filter(|s| found.contains(s)).unwrap_or(first);
         self.select(id);
+        // On to the project's changes, wherever the search was opened from.
+        self.project_search_from_list = false;
         self.end_project_search();
     }
 
     /// Closes the sidebar's search field, and brings the selected project into sight in the whole list. The
-    /// keyboard, if it was in the field, goes to the list.
+    /// keyboard, if it was in the field, goes back to the projects if typing there opened the search (#132), else to
+    /// the list of changes.
     pub fn end_project_search(&mut self) {
+        let from_list = std::mem::take(&mut self.project_search_from_list);
         self.project_search = None;
+        self.search_collapsed.clear();
         self.reveal_selected_project = true;
-        if self.focus == Some(ids::project_search()) && self.list_visible {
-            self.focus_request = Some(ids::list());
+        if self.focus == Some(ids::project_search()) {
+            if from_list {
+                self.focus_request = Some(ids::projects());
+            } else if self.list_visible {
+                self.focus_list();
+            }
+        }
+    }
+
+    /// Whether the row of a project or a group (by its key) is folded, in the list as it is: during a search, as the
+    /// search has folded it (#132).
+    pub fn is_key_collapsed(&self, key: &str) -> bool {
+        if self.is_searching_projects() {
+            self.search_collapsed.iter().any(|k| k == key)
+        } else {
+            self.collapsed_keys().iter().any(|k| k == key)
         }
     }
 
     pub fn is_collapsed(&self, id: ProjectId) -> bool {
-        self.project(id).is_some_and(|p| self.collapsed_keys().contains(&project_tree::key(&p.url)))
+        self.project(id).is_some_and(|p| self.is_key_collapsed(&project_tree::key(&p.url)))
     }
 
     /// The projects next to this one under the same parent (or in the same group), in order (itself included).
@@ -1652,6 +1824,9 @@ impl App {
     }
 
     pub fn can_move_project(&self, id: ProjectId, delta: isize) -> bool {
+        if !self.orders_projects_by_hand() {
+            return false;
+        }
         let siblings = self.siblings(id);
         siblings.iter().position(|s| *s == id).is_some_and(|p| {
             let target = p as isize + delta;
@@ -1686,6 +1861,16 @@ impl App {
     pub fn toggle_collapsed(&mut self, id: ProjectId) {
         let Some(url) = self.project(id).map(|p| p.url.clone()) else { return };
         let key = project_tree::key(&url);
+        // During a search, only for the search (#132); the selection still never goes out of sight.
+        if self.is_searching_projects() {
+            if self.search_collapsed.contains(&key) {
+                self.search_collapsed.retain(|k| *k != key);
+            } else {
+                self.search_collapsed.push(key);
+                self.select_if_folded_into(id);
+            }
+            return;
+        }
         if self.is_collapsed(id) {
             self.settings.collapsed.retain(|c| project_tree::key(c) != key);
         } else {
@@ -1702,6 +1887,8 @@ impl App {
     }
 
     pub fn select(&mut self, id: ProjectId) {
+        // Picked while the work tree selected last time was still to be listed (#166): this one stays.
+        self.awaited_selection = None;
         // Chosen from elsewhere (Quick Open, a new repository found): it must be in sight.
         if let Some(index) = self.projects.iter().position(|p| p.id == id) {
             let keys = self.project_keys();
@@ -1737,13 +1924,16 @@ impl App {
         if self.projects.is_empty() {
             return;
         }
-        let n = self.projects.len() as isize;
-        let index = self.projects.iter().position(|p| Some(p.id) == self.selected).unwrap_or(0) as isize;
-        let id = self.projects[((index + offset) % n + n) as usize % n as usize].id;
-        self.select(id);
+        let listed = self.projects_as_listed();
+        let n = listed.len() as isize;
+        let index = listed.iter().position(|id| Some(*id) == self.selected).unwrap_or(0) as isize;
+        self.select(listed[((index + offset) % n + n) as usize % n as usize]);
     }
 
     pub fn refresh_current(&mut self) {
+        if self.folders.is_some() {
+            return self.compare_folders();
+        }
         if let Some(folder) = self.group_in_view() {
             self.refresh_group_changes(&folder);
             return;
@@ -1766,9 +1956,13 @@ impl App {
         if Some(id) != self.selected {
             return;
         }
-        if self.sidebar_visible {
-            if let Some(p) = self.project_mut(id) {
+        let tree = self.tree_shows();
+        if let Some(p) = self.project_mut(id) {
+            if tree {
                 p.load_tree();
+            }
+            if std::mem::take(&mut p.graph_stale) && self.graph_is_open() && self.git_graph.project == Some(id) {
+                self.refresh_graph_if_moved();
             }
         }
         self.sync_viewer();
@@ -1789,6 +1983,8 @@ impl App {
             self.viewer.clear();
             return;
         };
+        let merging = self.project(id).is_some_and(|p| p.status.operation.is_some());
+        self.viewer.set_merging(merging);
         // Closed with the header's × (#87): nothing until a file is picked again, not even the list's first one.
         if let Some(p) = self.project_mut(id) {
             if p.viewer_stays_closed() {
@@ -1852,7 +2048,7 @@ impl App {
                     if !sel.starts_with("f:") {
                         return; // a folder or group row; leave the viewer alone
                     }
-                    if let Some(change) = p.changes().iter().find(|c| ChangeRow::change_id(c) == sel).cloned() {
+                    if let Some(change) = p.changes().iter().find(|c| ChangeRow::is_for(&sel, c)).cloned() {
                         self.show_change(&change, id);
                         return;
                     }
@@ -1942,7 +2138,7 @@ impl App {
             return;
         }
         let Some(sel) = p.selected_change_id.clone() else { return };
-        let Some(change) = p.changes().iter().find(|c| ChangeRow::change_id(c) == sel).cloned() else { return };
+        let Some(change) = p.changes().iter().find(|c| ChangeRow::is_for(&sel, c)).cloned() else { return };
         self.leave_loose_file();
         let p = self.project_mut(id).expect("project");
         p.revision_view = None;
@@ -2036,7 +2232,7 @@ impl App {
 
     /// "Always Select Opened File": the tree follows whatever the viewer shows.
     pub(super) fn follow(&mut self, path: &str, id: ProjectId) {
-        if !self.settings.follow_file || !self.sidebar_visible {
+        if !self.settings.follow_file || !self.tree_shows() {
             return;
         }
         let Some(p) = self.project_mut(id) else { return };
@@ -2113,9 +2309,11 @@ impl App {
         if tab == ProjectTab::Log && self.group_in_view().is_some() {
             self.selected_group = None;
         }
+        // The viewer follows the list from one tab to another, from the file tree's too (#167).
+        let files = self.selected.is_some_and(|id| self.shows_files_tab(id));
         if let Some(p) = self.current_project_mut() {
-            if p.tab != tab {
-                p.tab = tab;
+            if p.tab != tab || files {
+                p.show_tab(tab);
                 p.browsed_path = None;
                 p.revision_view = None;
                 p.follows_list = true;
@@ -2170,6 +2368,9 @@ impl App {
 
     /// The path of the file Next (1) or Previous (-1) File would show, for a hint before moving; None at either end.
     pub fn peek_file(&self, delta: i32) -> Option<String> {
+        if self.folders.is_some() {
+            return self.folder_step_target(delta).map(|c| c.path);
+        }
         self.file_step_target(delta).map(|step| match step {
             FileStep::Group(_, change) | FileStep::Compare(change) | FileStep::Changes(change) | FileStep::Log(change) => change.path,
             FileStep::Tree { path, .. } => path,
@@ -2178,6 +2379,9 @@ impl App {
 
     /// Moves to the next/previous file in the active list. Returns false at either end.
     pub fn step_file(&mut self, delta: i32) -> bool {
+        if self.folders.is_some() {
+            return self.step_folder_file(delta);
+        }
         let (Some(id), Some(target)) = (self.selected, self.file_step_target(delta)) else { return false };
         if let Some(p) = self.project_mut(id) {
             p.follows_list = true;
@@ -2291,6 +2495,8 @@ impl App {
         self.viewer.set_base_stamp(head);
         let Some(p) = self.project(id) else { return };
         let request = self.worktree_request(&path, p);
+        let merging = p.status.operation.is_some();
+        self.viewer.set_merging(merging);
         if self.kept_tab_takes(&request, id, line) {
             return;
         }
@@ -2446,6 +2652,8 @@ impl App {
         self.settings.ignore_whitespace = !self.settings.ignore_whitespace;
         self.settings.save();
         self.viewer.set_ignore_whitespace(self.settings.ignore_whitespace);
+        // White space counts in which files differ, too.
+        self.compare_folders();
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -2454,9 +2662,9 @@ impl App {
             return self.refuse_hiding();
         }
         // Hidden with the keyboard in its file tree, the sidebar hands it to what shows, the diff first.
-        let in_tree = self.sidebar_visible && self.focus == Some(ids::tree());
+        let had_focus = self.sidebar_visible && self.keyboard_region() == Some(crate::layout::Region::Sidebar);
         self.sidebar_visible = !self.sidebar_visible;
-        if in_tree {
+        if had_focus {
             self.focus_after_hiding();
         }
     }
@@ -2469,19 +2677,19 @@ impl App {
         if self.list_visible && !self.can_hide(crate::layout::Region::List) {
             return self.refuse_hiding();
         }
-        let in_list = self.list_visible && self.focus.is_some_and(|f| f == ids::list() || f == ids::log_files());
+        let had_focus = self.list_visible && self.keyboard_region() == Some(crate::layout::Region::List);
         self.list_visible = !self.list_visible;
-        if in_list {
+        if had_focus {
             self.focus_after_hiding();
         }
     }
 
     /// Alt+0 / Alt+9: show that tool window, or hide the list if it is already showing it.
     pub fn toggle_tab(&mut self, tab: ProjectTab) {
-        let Some(p) = self.current_project() else { return };
-        if self.list_visible && p.tab == tab {
+        let Some(id) = self.current_project().map(|p| p.id) else { return };
+        if self.list_visible && self.tab_on_top(id) == Some(tab) {
             // As in the IDE: the first press brings the keyboard to the tool window, the next one hides it.
-            let in_list = self.focus.is_some_and(|f| f == ids::list() || f == ids::log_files());
+            let in_list = self.keyboard_region() == Some(crate::layout::Region::List);
             if in_list && !self.can_hide(crate::layout::Region::List) {
                 self.refuse_hiding();
             } else if in_list {
@@ -2496,18 +2704,19 @@ impl App {
         }
     }
 
-    /// Alt+1, the IDE's Project tool window: the file tree in the sidebar. Pressed again with the tree focused, it hides
-    /// the sidebar.
+    /// Alt+1, the IDE's Project tool window: the file tree. Pressed again with the tree focused, it hides the sidebar, or
+    /// with the tree as a tab (#167) the list.
     pub fn toggle_file_tree(&mut self) {
         if self.current_project().is_none() {
             self.toggle_sidebar();
             return;
         }
-        if self.sidebar_visible && self.focus == Some(ids::tree()) {
-            if !self.can_hide(crate::layout::Region::Sidebar) {
+        let in_list = self.settings.tree_in_list;
+        if self.tree_shows() && self.focus == Some(ids::tree()) {
+            if !self.can_hide(if in_list { crate::layout::Region::List } else { crate::layout::Region::Sidebar }) {
                 return self.refuse_hiding();
             }
-            self.sidebar_visible = false;
+            *(if in_list { &mut self.list_visible } else { &mut self.sidebar_visible }) = false;
             self.focus_after_hiding();
         } else {
             self.focus_tree();
@@ -2515,7 +2724,7 @@ impl App {
     }
 
     pub fn focus_tree(&mut self) {
-        self.sidebar_visible = true;
+        self.show_tree();
         if let Some(p) = self.current_project_mut() {
             p.load_tree();
             p.tree_reveal = true;
@@ -2526,6 +2735,10 @@ impl App {
 
     pub fn focus_list(&mut self) {
         self.list_visible = true;
+        // The file tree is what the list shows (#167).
+        if self.selected.is_some_and(|id| self.shows_files_tab(id)) {
+            return self.focus_tree();
+        }
         self.focus_request = Some(ids::list());
     }
 
@@ -2818,6 +3031,12 @@ impl App {
     }
 
     pub fn viewer_context_menu(&mut self) -> Vec<MenuItem> {
+        if self.compares_texts() {
+            return self.text_context_menu();
+        }
+        if self.folders.is_some() {
+            return self.folder_viewer_menu();
+        }
         if self.viewer.request.is_none() {
             return Vec::new();
         }
@@ -3072,6 +3291,9 @@ impl Program for App {
             self.bootstrap(platform);
         }
         if let Some(Event::FocusChanged(active)) = &ui.event {
+            if self.window_active && !active {
+                self.left_front(platform);
+            }
             self.window_active = *active;
         }
         if let Some(Event::FocusChanged(true)) = &ui.event {
@@ -3084,6 +3306,7 @@ impl Program for App {
             for p in &mut self.projects {
                 p.poll_soon();
             }
+            self.reorder_projects(Duration::from_millis(300), Duration::from_secs(2));
         }
         if let Some(Event::FocusChanged(false)) = &ui.event {
             // Typing goes to the file when the window loses the keyboard, as the IDE does.
@@ -3094,7 +3317,14 @@ impl Program for App {
         }
         if let Some(Event::Files(paths)) = &ui.event {
             self.drop_targeted = false;
-            let paths = paths.clone();
+            let mut paths = paths.clone();
+            if self.compares_texts() {
+                self.drop_texts(std::mem::take(&mut paths), ui.mouse());
+            }
+            if self.folders.is_some() {
+                let side = folder_comparison::side_at(ui.bounds(), ui.mouse());
+                self.drop_folders(std::mem::take(&mut paths), side);
+            }
             // Dropped on a terminal: typed in as quoted paths. Pictures dropped on a Markdown page: shown there (#42).
             // Anywhere else: added as projects.
             let mouse = ui.mouse();
@@ -3112,6 +3342,7 @@ impl Program for App {
                         s.write_input(format!("{} ", text.join(" ")).into_bytes());
                         self.focus_terminal_session(id);
                     }
+                    None if paths.is_empty() => {}
                     None => self.add_projects(paths),
                 }
             }
@@ -3133,10 +3364,13 @@ impl Program for App {
                 }
             }
         }
+        self.step_project_order(ui.st.buttons.contains(&true));
         self.update_memory(platform);
         self.update_commit_ticks();
         self.drain_terminal_events();
+        self.start_scripts(platform);
         self.poll_terminals(platform);
+        self.send_notes(platform);
         if self.step_terminal_motion() {
             // The terminals are growing to fill the window, or shrinking back.
             ui.request_repaint();
@@ -3144,11 +3378,15 @@ impl Program for App {
         commands::handle_shortcuts(self, ui);
         crate::views::root(self, ui, platform);
         self.drain_events();
+        if self.asks_next() {
+            // What was asked is answered: the next frame asks what waited for it.
+            ui.request_repaint();
+        }
         if let Some(id) = self.focus_request.take() {
             ui.focus(id);
             ui.request_repaint();
         }
-        if let Some(t) = next.or_else(|| self.tick_deadline()) {
+        if let Some(t) = self.next_frame_at(next) {
             ui.repaint_after(t.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
         }
         if self.jobs.busy() || self.viewer.jobs.busy() || self.viewer.is_loading {
@@ -3192,6 +3430,8 @@ impl Program for App {
                 }
                 PlatformRequest::OpenFolder(path) => platform.open_folder(&path),
                 PlatformRequest::NewWindow(path) => platform.open_window(&path),
+                PlatformRequest::NewTextComparison => platform.open_text_comparison(),
+                PlatformRequest::NewFolderComparison => platform.open_folder_comparison(),
                 PlatformRequest::OpenUrl(url) => platform.open_url(&url),
                 PlatformRequest::Reveal(path) => platform.reveal(&path),
                 PlatformRequest::Copy(text) => platform.clipboard().set(&text),
@@ -3207,6 +3447,14 @@ impl Program for App {
         // A request made by one just run (a folder picked for a new window) runs in the next frame.
         if !self.requests.is_empty() {
             ui.request_repaint();
+        }
+        if self.compares_texts() {
+            platform.set_title(&format!("{} — DiffCode", l("Compare Text", "比较文本")));
+            return;
+        }
+        if self.folders.is_some() {
+            platform.set_title(&format!("{} — DiffCode", l("Compare Folders", "比较文件夹")));
+            return;
         }
         let file = self.viewer.request.as_ref().map(|r| crate::core::util::file_name(&r.path));
         // A file opened on its own is titled with its folder in the project's place.
@@ -3251,12 +3499,12 @@ impl Program for App {
     }
 
     fn window_placement(&self) -> Option<WindowPlace> {
-        // A window of one folder opens where the system puts new windows, not over the main one.
-        if self.single.is_some() { None } else { self.settings.window }
+        // A window of one folder, or of two texts, opens where the system puts new windows, not over the main one.
+        if self.is_main_window() { self.settings.window } else { None }
     }
 
     fn save_window_placement(&mut self, placement: WindowPlace) {
-        if self.single.is_some() {
+        if !self.is_main_window() {
             return;
         }
         self.settings.window = Some(placement);
@@ -3270,17 +3518,35 @@ impl Program for App {
             self.pending_folders.extend(folders);
         }
     }
+
+    fn note_clicked(&mut self, note: &crate::platform::Note) {
+        self.show_noted(note);
+    }
+
+    fn background(&mut self, platform: &mut dyn Platform) -> bool {
+        self.watch_in_background(platform)
+    }
 }
 
 impl App {
     /// The next moment something is due without an event: a search after typing stops.
+    /// When the next frame is due if nothing happens: what `tick` asked for or a deadline of ours, whichever comes first.
+    /// The next automatic fetch is minutes away, and a look at the terminals does not wait for it.
+    pub(super) fn next_frame_at(&self, ticked: Option<Instant>) -> Option<Instant> {
+        [ticked, self.tick_deadline()].into_iter().flatten().min()
+    }
+
     fn tick_deadline(&self) -> Option<Instant> {
         let log = self.log_search_at.map(|(_, at)| at);
-        [self.find_in_path.search_at, log, self.terminal_deadline()].into_iter().flatten().min()
+        [self.find_in_path.search_at, log, self.terminal_deadline(), self.project_order_deadline()].into_iter().flatten().min()
     }
 
     /// The language picked differs from the one the interface was started in.
     pub fn language_needs_restart(&self) -> bool {
+        // Not one comparing two texts, which would be lost: the next such window is in it.
+        if self.is_comparison_window() {
+            return false;
+        }
         self.settings.language.is_chinese(self.system_chinese) != crate::core::lang::is_chinese()
     }
 

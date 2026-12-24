@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use super::change_tree::{self, ChangeRow};
+use super::patch_actions::PatchSource;
 use super::project::{Comparison, ComparisonEnd, HistoryFilter, LogRange, ProjectId, ProjectTab};
 use super::{copy_path_items, App, MenuItem, PlatformRequest, Popup};
 use crate::core::annotations::AnnotationEntry;
@@ -35,7 +36,7 @@ impl App {
         p.browsed_path = None;
         p.revision_view = None;
         p.follows_list = true;
-        p.tab = ProjectTab::Log;
+        p.show_tab(ProjectTab::Log);
         p.commits.clear();
         p.selected_commit_id = hash.clone();
         p.selected_commit_file_id = None;
@@ -252,6 +253,7 @@ impl App {
                 }
                 Some(HistoryFilter { path: request.path.clone(), lines: one_based(range), rev: hash.clone(), folder: false })
             }
+            Source::Folders { .. } => None,
             Source::Revision { hash } => {
                 // The file as a commit has it (#119): like the right side of that commit's diff.
                 let Some((_, range)) = lines else {
@@ -333,7 +335,7 @@ impl App {
         p.browsed_path = None;
         p.revision_view = None;
         p.follows_list = true;
-        p.tab = ProjectTab::Changes;
+        p.show_tab(ProjectTab::Changes);
         self.list_visible = true;
         self.project_mut(id).expect("project").load_comparison();
         self.focus_list();
@@ -385,9 +387,9 @@ impl App {
         };
         let (older, older_title) = (c.target.clone(), c.title.clone());
         let range = if newer_side {
-            LogRange { include: newer, exclude: older, include_title: newer_title, exclude_title: older_title, newer_side: true, heading: None }
+            LogRange { include: newer, exclude: older, include_title: newer_title, exclude_title: older_title, newer_side: true, heading: None, push: None }
         } else {
-            LogRange { include: older, exclude: newer, include_title: older_title, exclude_title: newer_title, newer_side: false, heading: None }
+            LogRange { include: older, exclude: newer, include_title: older_title, exclude_title: newer_title, newer_side: false, heading: None, push: None }
         };
         self.selected_group = None;
         if self.selected != Some(id) {
@@ -403,7 +405,7 @@ impl App {
         p.browsed_path = None;
         p.revision_view = None;
         p.follows_list = true;
-        p.tab = ProjectTab::Log;
+        p.show_tab(ProjectTab::Log);
         p.commits.clear();
         p.selected_commit_id = None;
         p.selected_commit_file_id = None;
@@ -540,8 +542,9 @@ impl App {
         items.push(MenuItem::separator());
         let picked = self.menu_commits(commit, &p.selected_commit_ids, &p.commits);
         let list = p.commits.clone();
-        self.add_history_edit_items(&mut items, commit, picked, &list, id);
+        self.add_history_edit_items(&mut items, commit, picked.clone(), &list, id);
         items.push(MenuItem::separator());
+        items.extend(self.patch_items(PatchSource::Commits(picked), id));
         {
             let (hash, short) = (hash.clone(), short.clone());
             items.push(MenuItem::new(l("Export Archive…", "导出压缩包…"), move |app| app.export_archive(hash, short, id)));
@@ -609,6 +612,6 @@ pub fn counts_in_head(request: &DiffRequest, side: Side) -> bool {
         Source::File => true,
         // The working tree beside the index (#35) is still the working tree.
         Source::Worktree { base } => side == Side::Right && (!request.is_against_head() || base == INDEX_REV),
-        Source::Commit { .. } | Source::Staged { .. } | Source::Revision { .. } => false,
+        Source::Commit { .. } | Source::Staged { .. } | Source::Revision { .. } | Source::Folders { .. } => false,
     }
 }

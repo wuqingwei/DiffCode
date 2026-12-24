@@ -64,11 +64,15 @@ pub struct Terminals {
     /// Tabs open when DiffCode last quit (#88), each opened again the first time its project's terminal shows, so
     /// projects not looked at start no shell.
     pub pending_tabs: Vec<SavedTerminalTab>,
+    /// Scripts asked for (#153), started with the next frame: that can ask what goes on in the tab of the last run.
+    pub scripts_to_run: Vec<super::project_scripts::ScriptRun>,
     next_id: SessionId,
     tx: mpsc::Sender<(SessionId, TermEvent)>,
     rx: mpsc::Receiver<(SessionId, TermEvent)>,
     waker: Option<Waker>,
     next_poll: Option<Instant>,
+    /// When the window last lost the keyboard, for the notifications (#134).
+    pub(super) left_front: Option<Instant>,
     /// The terminal that had the keyboard last frame, for focus reports.
     had_focus: Option<SessionId>,
 }
@@ -90,11 +94,13 @@ impl Default for Terminals {
             tab_scroll: Default::default(),
             last_active: HashMap::new(),
             pending_tabs: Vec::new(),
+            scripts_to_run: Vec::new(),
             next_id: 1,
             tx,
             rx,
             waker: None,
             next_poll: None,
+            left_front: None,
             had_focus: None,
         }
     }
@@ -159,6 +165,11 @@ impl Terminals {
         self.sessions.iter().filter(|s| s.is_busy && !s.has_ended).collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn read_now(&mut self) {
+        self.next_poll = None;
+    }
+
     pub fn terminate_all(&mut self) {
         for s in &mut self.sessions {
             s.terminate();
@@ -188,7 +199,7 @@ fn check_foreground(s: &mut Session, platform: &mut dyn Platform) {
     let Some(pid) = s.pid else { return };
     match platform.foreground_process(pid) {
         Some(name) => {
-            s.is_busy = !s.then.as_ref().is_some_and(|then| then.eq_ignore_ascii_case(&name));
+            s.is_busy = !s.is_shell_after(&name);
             s.process_name = name;
         }
         None => {
@@ -235,7 +246,7 @@ impl App {
     /// Every tab, in the order the sidebar lists their projects, those of no project last; a project's own in the order
     /// they were opened.
     pub fn terminal_tabs(&self) -> Vec<TabId> {
-        let order: HashMap<ProjectId, usize> = self.projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let order: HashMap<ProjectId, usize> = self.projects_as_listed().into_iter().enumerate().map(|(i, p)| (p, i)).collect();
         let mut tabs: Vec<(usize, usize, TabId)> = self
             .terminals
             .tabs
@@ -299,7 +310,7 @@ impl App {
 
     /// Remembers the terminal's tab as the one picked, and as its project's last used, and the terminal as the pane last
     /// used in it.
-    fn picked_terminal(&mut self, id: SessionId) {
+    pub(super) fn picked_terminal(&mut self, id: SessionId) {
         let Some(tab) = self.terminals.tab_of_mut(id) else { return };
         tab.active = id;
         let (tab, project) = (tab.id, tab.project);
@@ -565,6 +576,39 @@ impl App {
         Some(id)
     }
 
+    /// The terminal of the project where `script` may run again (#153): one of the tab last used there first, else the
+    /// newest. What goes on in each is looked up now rather than at the last poll.
+    pub(super) fn terminal_free_for(&mut self, script: &str, project: ProjectId, platform: &mut dyn Platform) -> Option<SessionId> {
+        let mut free = Vec::new();
+        for s in self.terminals.sessions.iter_mut().filter(|s| s.project == Some(project) && s.script.as_deref() == Some(script)) {
+            if !s.has_ended {
+                check_foreground(s, platform);
+            }
+            if s.can_run_again() {
+                free.push(s.id);
+            }
+        }
+        let shown = self.active_terminal(project).and_then(|id| self.terminals.tab_of(id)).map(|t| t.id);
+        let in_shown = |id: &SessionId| self.terminals.tab_of(*id).map(|t| t.id) == shown;
+        free.iter().rev().find(|id| in_shown(id)).or(free.last()).copied()
+    }
+
+    /// A new terminal in the place of `old`, which ends: in its pane of its tab, with the keyboard.
+    pub(super) fn replace_terminal(&mut self, old: SessionId, directory: PathBuf) -> Option<SessionId> {
+        let project = self.terminals.tab_of(old)?.project;
+        let new = self.make_session(project, directory);
+        let tab = self.terminals.tab_of_mut(old)?;
+        tab.panes = tab.panes.map(&mut |id| if *id == old { new } else { *id });
+        tab.active = new;
+        if let Some(s) = self.terminals.session_mut(old) {
+            s.terminate();
+        }
+        self.terminals.sessions.retain(|s| s.id != old);
+        self.terminals.visible = true;
+        self.focus_terminal_session(new);
+        Some(new)
+    }
+
     /// Ctrl+Shift+T or ＋: a new tab in the current project; maximized, in the project of the tab that shows (a tab of
     /// no project gets a sibling in the home folder), as a terminal opens a new tab where the current one is.
     pub fn open_terminal_in_current_project(&mut self) {
@@ -667,6 +711,11 @@ impl App {
         if let Some(id) = self.shown_terminal() {
             self.focus_terminal_session(id);
         }
+    }
+
+    /// Back at once, for something else in the window to show.
+    pub fn leave_maximized_terminal(&mut self) {
+        self.restore_terminals(false);
     }
 
     fn restore_terminals(&mut self, animated: bool) {
@@ -1013,7 +1062,7 @@ impl App {
             match event {
                 TermEvent::Title(title) => {
                     if let Some(s) = self.terminals.session_mut(id) {
-                        s.title = title;
+                        s.set_title(title);
                     }
                 }
                 TermEvent::ResetTitle => {
@@ -1056,12 +1105,14 @@ impl App {
                 TermEvent::ChildExit(status) => {
                     let close = self.terminals.session_mut(id).is_some_and(|s| s.exited(status.success()));
                     if close {
+                        self.shell_ended(id, Instant::now());
                         self.terminal_ended(id);
                     }
                 }
                 TermEvent::Exit => {
                     let close = self.terminals.session_mut(id).is_some_and(|s| s.exited(true));
                     if close {
+                        self.shell_ended(id, Instant::now());
                         self.terminal_ended(id);
                     }
                 }
@@ -1093,17 +1144,28 @@ impl App {
         }
     }
 
-    /// Which program each tab is running, checked only while the panel, which lists them all, is on screen.
+    /// Which program each tab is running, checked only while the panel, which lists them all, is on screen, or a command's
+    /// end is waited for (#134).
     pub fn poll_terminals(&mut self, platform: &mut dyn Platform) {
-        if !self.terminals.visible || self.terminals.sessions.is_empty() {
+        let now = Instant::now();
+        let every = match self.terminals.visible {
+            _ if self.terminals.sessions.is_empty() => None,
+            true => Some(POLL),
+            false => self.watches_commands(now).then_some(super::command_watch::POLL_APART),
+        };
+        let Some(every) = every else {
             self.terminals.next_poll = None;
             return;
-        }
-        let now = Instant::now();
-        if self.terminals.next_poll.is_some_and(|t| t > now) {
+        };
+        if self.terminals.next_poll.is_some_and(|t| t > now && t <= now + every) {
             return;
         }
-        self.terminals.next_poll = Some(now + POLL);
+        self.terminals.next_poll = Some(now + every);
+        self.check_terminals(platform);
+        self.read_commands(self.window_active, now);
+    }
+
+    pub(super) fn check_terminals(&mut self, platform: &mut dyn Platform) {
         for s in self.terminals.sessions.iter_mut().filter(|s| !s.has_ended) {
             check_foreground(s, platform);
         }

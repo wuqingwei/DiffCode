@@ -31,6 +31,9 @@ final class TextBuffer {
         return cols
     }
 
+    /// Nothing is written in it: no lines, or the one empty line of a text being typed.
+    var isBlank: Bool { lines.count <= 1 && lines.first?.isEmpty != false }
+
     func spans(at line: Int) -> [SyntaxSpan] {
         line < spans.count ? spans[line] : []
     }
@@ -42,6 +45,8 @@ final class TextBuffer {
         let count = lines.count
         let result = TextEditing.replace(&lines, from: from, to: to, with: text)
         let raw = result.raw
+        // With every line replaced, none of the old ones is the widest any more.
+        if raw.removed == count { maxColumns = 0 }
         for row in raw.start..<(raw.start + raw.inserted) {
             maxColumns = max(maxColumns, Self.columns(of: lines[row]))
         }
@@ -91,6 +96,12 @@ struct Hunk: Equatable {
         if rightCount == 0 { return .deleted }
         return .modified
     }
+
+    /// The same change with its sides exchanged.
+    var mirrored: Hunk {
+        Hunk(leftStart: rightStart, leftCount: rightCount, rightStart: leftStart, rightCount: leftCount,
+             leftInline: rightInline, rightInline: leftInline)
+    }
 }
 
 /// A run of lines that scrolls as a unit. Unchanged runs have equal counts on both sides;
@@ -115,7 +126,11 @@ struct UnifiedRow {
     var hunk: Int32
 }
 
-enum Side: Int { case left = 0, right = 1 }
+enum Side: Int {
+    case left = 0, right = 1
+
+    var other: Side { self == .left ? .right : .left }
+}
 
 /// What `git diff` tells of a side of a comparison besides its lines (#115).
 struct SideFile: Equatable {
@@ -123,12 +138,15 @@ struct SideFile: Equatable {
     var exists = false
     /// Its last line ends with a line break.
     var finalNewline = false
+    /// How its lines end; nil when it has no line break.
+    var lineBreak: LineBreak?
 }
 
 extension SideFile {
     /// For the bytes a side was read from; nil when there is no file there.
     init(_ data: Data?) {
-        self.init(exists: data != nil, finalNewline: data.map(TextCodec.endsWithNewline) ?? false)
+        self.init(exists: data != nil, finalNewline: data.map(TextCodec.endsWithNewline) ?? false,
+                  lineBreak: data.flatMap { HunkPatch.isUTF16($0) ? nil : LineBreak($0) })
     }
 }
 
@@ -139,8 +157,8 @@ final class DiffDocument {
         case message(title: String, detail: String)
     }
 
-    let left: TextBuffer
-    let right: TextBuffer
+    private(set) var left: TextBuffer
+    private(set) var right: TextBuffer
     private(set) var hunks: [Hunk]
     private(set) var segments: [Segment]
     private(set) var virtualLineCount: Int
@@ -154,6 +172,10 @@ final class DiffDocument {
     var loadMilliseconds: Double = 0
     /// Set when the right side is a file in the working tree: how to write it back, or why it cannot be.
     var editing: EditInfo?
+    /// No file, but the commit a submodule is at (`Submodule`): nothing to edit, roll back line by line or annotate.
+    var isSubmodule = false
+    /// Git or the disk failed at it, so there is only a message: worth asking for again (#172).
+    var isUnread = false
     /// The files the two sides of a comparison were read from, as "Copy This Change" names them (#115).
     var leftFile = SideFile(), rightFile = SideFile()
 
@@ -167,6 +189,29 @@ final class DiffDocument {
 
     var additions: Int { hunks.reduce(0) { $0 + $1.rightCount } }
     var deletions: Int { hunks.reduce(0) { $0 + $1.leftCount } }
+
+    /// The titles over the two sides, with how their lines end where that is a change of its own: the text of the lines is
+    /// what is compared, so nothing else shows it. In the working tree CRLF is mostly git's doing (`core.autocrlf`,
+    /// `.gitattributes`): `counted`, how many lines git says were added and removed, tells whether it is.
+    func titles(counted: () -> (additions: Int, deletions: Int)?) -> (left: String, right: String) {
+        guard let old = leftFile.lineBreak, let new = rightFile.lineBreak, old != new else { return (leftTitle, rightTitle) }
+        if editing != nil {
+            guard let counted = counted(), countsLineEndings(counted, isMixed: old == .mixed || new == .mixed) else {
+                return (leftTitle, rightTitle)
+            }
+        }
+        return ("\(leftTitle) · \(old.name)", "\(rightTitle) · \(new.name)")
+    }
+
+    /// Whether git, which says how many lines were added and removed, takes lines for changed that only end otherwise.
+    private func countsLineEndings(_ counted: (additions: Int, deletions: Int), isMixed: Bool) -> Bool {
+        let same = left.lines.count - deletions
+        // Written anew: that counts whole too, though a blank line of it may be the same as before.
+        guard same * 2 >= min(left.lines.count, right.lines.count) else { return false }
+        if isMixed { return counted.additions > additions && counted.deletions > deletions }
+        // Every line of the old version that has a line break is gone then, whatever was typed since git counted.
+        return counted.deletions + (leftFile.finalNewline ? 0 : 1) >= left.lines.count
+    }
 
     init(left: TextBuffer, right: TextBuffer, hunks: [Hunk], language: LanguageSpec,
          content: Content = .text, isPlainFile: Bool = false) {
@@ -182,6 +227,30 @@ final class DiffDocument {
     func setHunks(_ hunks: [Hunk]) {
         (self.hunks, segments, virtualLineCount) = Self.layout(hunks, leftCount: left.lines.count, rightCount: right.lines.count)
         unifiedCache = nil
+    }
+
+    /// One side has no text at all.
+    var hasBlankSide: Bool { left.isBlank || right.isBlank }
+
+    /// Exchanges the two sides (#135), their titles and their changes with them.
+    func swapSides() {
+        swap(&left, &right)
+        swap(&leftTitle, &rightTitle)
+        swap(&leftFile, &rightFile)
+        setHunks(hunks.map(\.mirrored))
+    }
+
+    /// Colours a side as `language`, whatever the other one is: each of two texts has its own (#135).
+    func colour(_ side: Side, as language: LanguageSpec) {
+        let buffer = buffer(side)
+        guard language.family != .plain else {
+            buffer.spans = []
+            buffer.states = nil
+            return
+        }
+        let colours = Highlighter.highlightTracking(buffer.lines, language: language)
+        buffer.spans = colours.spans
+        buffer.states = colours.states
     }
 
     private static func layout(_ hunks: [Hunk], leftCount: Int, rightCount: Int) -> ([Hunk], [Segment], Int) {
@@ -636,6 +705,9 @@ struct DiffRequest: Equatable {
         case file
         /// A file as commit `hash` has it, on its own as a plain file shows (#119); never edited.
         case revision(hash: String)
+        /// The file of that path in the folder `left` against the one in `root` (#146), both as they are on disk;
+        /// never edited.
+        case folders(left: URL)
     }
 
     var root: URL
@@ -694,8 +766,19 @@ enum DiffLoader {
         return doc
     }
 
-    private static func readWorktree(_ root: URL, _ path: String) async -> Data? {
-        await HostFiles.read(root.appendingPathComponent(path))
+    /// In place of a diff one side of which could not be read: never shown as if that side had no file (#172).
+    private static func unread(_ error: Error) -> DiffDocument {
+        let detail = L("DiffCode tries again by itself.", "稍后会自动重试。") + "\n" + error.localizedDescription
+        let doc = DiffDocument.message(L("Could not read the file", "读取文件失败"), detail: detail)
+        doc.isUnread = true
+        return doc
+    }
+
+    /// A file in a folder being compared (#146); of a link, where it leads, as git keeps one.
+    private static func readOrLink(_ folder: URL, _ path: String) -> Data? {
+        let file = folder.appendingPathComponent(path).path
+        if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: file) { return Data(target.utf8) }
+        return try? Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
     }
 
     private static func build(_ request: DiffRequest) async -> DiffDocument {
@@ -709,8 +792,9 @@ enum DiffLoader {
 
         switch request.source {
         case .file:
-            newData = await readWorktree(root, request.path)
+            do { newData = try await HostFiles.readOrExplain(root.appendingPathComponent(request.path)) } catch { return unread(error) }
             guard let data = newData else {
+                if let commit = await Submodule.sides(request)?.new { return await submodule(commit, request) }
                 return .message(L("File not found", "文件不存在"), detail: request.path)
             }
             if imageExtensions.contains(ext) {
@@ -729,7 +813,9 @@ enum DiffLoader {
             return doc
 
         case .revision(let hash):
-            guard let data = await Git.blob(rev: hash, path: request.path, in: root) else {
+            do { newData = try await Git.readBlob(rev: hash, path: request.path, in: root) } catch { return unread(error) }
+            guard let data = newData else {
+                if let commit = await Submodule.sides(request)?.new { return await submodule(commit, request, title: String(hash.prefix(7))) }
                 return .message(L("Not in this commit", "这次提交里没有这个文件"), detail: "\(request.path) @ \(hash.prefix(7))")
             }
             if imageExtensions.contains(ext) {
@@ -749,9 +835,9 @@ enum DiffLoader {
         case .worktree(let base):
             let hasOld = request.kind != .added && request.kind != .untracked
             let hasNew = request.kind != .deleted
-            async let old: Data? = hasOld ? Git.blob(rev: base, path: request.oldPath ?? request.path, in: root) : nil
-            if hasNew { newData = await readWorktree(root, request.path) }
-            oldData = await old
+            async let old: Data? = hasOld ? Git.readBlob(rev: base, path: request.oldPath ?? request.path, in: root) : nil
+            async let new: Data? = hasNew ? HostFiles.readOrExplain(root.appendingPathComponent(request.path)) : nil
+            do { (oldData, newData) = try await (old, new) } catch { return unread(error) }
             // A commit compared with is named by its short hash, as in a commit's own diff.
             switch base {
             case Git.emptyTree: leftTitle = L("Empty", "空")
@@ -765,22 +851,28 @@ enum DiffLoader {
         case .staged(let base):
             let hasOld = request.kind != .added && base != Git.emptyTree
             let hasNew = request.kind != .deleted
-            async let old: Data? = hasOld ? Git.blob(rev: base, path: request.oldPath ?? request.path, in: root) : nil
-            async let new: Data? = hasNew ? Git.blob(rev: Git.indexRev, path: request.path, in: root) : nil
-            oldData = await old
-            newData = await new
+            async let old: Data? = hasOld ? Git.readBlob(rev: base, path: request.oldPath ?? request.path, in: root) : nil
+            async let new: Data? = hasNew ? Git.readBlob(rev: Git.indexRev, path: request.path, in: root) : nil
+            do { (oldData, newData) = try await (old, new) } catch { return unread(error) }
             leftTitle = base == Git.emptyTree ? L("Empty", "空") : base
             rightTitle = L("Staged", "暂存区")
 
         case .commit(let hash, let parent):
             let hasOld = request.kind != .added && parent != nil
             let hasNew = request.kind != .deleted
-            async let old: Data? = hasOld ? Git.blob(rev: parent ?? "", path: request.oldPath ?? request.path, in: root) : nil
-            async let new: Data? = hasNew ? Git.blob(rev: hash, path: request.path, in: root) : nil
-            oldData = await old
-            newData = await new
+            async let old: Data? = hasOld ? Git.readBlob(rev: parent ?? "", path: request.oldPath ?? request.path, in: root) : nil
+            async let new: Data? = hasNew ? Git.readBlob(rev: hash, path: request.path, in: root) : nil
+            do { (oldData, newData) = try await (old, new) } catch { return unread(error) }
             leftTitle = parent.map { String($0.prefix(7)) } ?? L("Empty", "空")
             rightTitle = String(hash.prefix(7))
+
+        case .folders(let left):
+            let missing = L("Not in this folder", "这个文件夹里没有")
+            if request.kind != .added { oldData = readOrLink(left, request.path) }
+            if request.kind != .deleted { newData = readOrLink(root, request.path) }
+            let names = FolderComparison.names(left.path, root.path)
+            leftTitle = request.kind == .added ? missing : names.0
+            rightTitle = request.kind == .deleted ? missing : names.1
         }
 
         func finish(_ doc: DiffDocument) -> DiffDocument {
@@ -789,11 +881,21 @@ enum DiffLoader {
             return doc
         }
 
+        var isSubmodule = false
         if oldData == nil && newData == nil {
-            return finish(.message(L("Nothing to show", "没有可显示的内容"),
-                                   detail: L("The file does not exist on either side.", "文件在两侧都不存在。")))
+            // The slash is how git lists a folder it does not look into: a repository in it that is no submodule.
+            if request.path.hasSuffix("/") {
+                return finish(.message(L("A repository of its own", "独立的仓库"),
+                                       detail: L("This folder is a git repository. What changes in it is not part of this one.",
+                                                 "这个文件夹本身是一个 git 仓库，里面的改动不算在当前仓库里。")))
+            }
+            guard let sides = await Submodule.sides(request) else {
+                return finish(.message(L("Nothing to show", "没有可显示的内容"),
+                                       detail: L("The file does not exist on either side.", "文件在两侧都不存在。")))
+            }
+            (oldData, newData, isSubmodule) = (sides.old, sides.new, true)
         }
-        if imageExtensions.contains(ext) {
+        if imageExtensions.contains(ext), !isSubmodule {
             return finish(DiffDocument(left: .empty, right: .empty, hunks: [], language: .plain,
                                        content: .image(old: oldData, new: newData)))
         }
@@ -807,12 +909,12 @@ enum DiffLoader {
         }
 
         // Decode and highlight both sides in parallel. The working tree side is read so that it can be edited.
-        let (oldBytes, newBytes) = (oldData, newData)
+        let (oldBytes, newBytes, lexer) = (oldData, newData, isSubmodule ? .plain : language)
         var worktreeURL: URL?
-        if case .worktree = request.source, newBytes != nil { worktreeURL = root.appendingPathComponent(request.path) }
+        if case .worktree = request.source, newBytes != nil, !isSubmodule { worktreeURL = root.appendingPathComponent(request.path) }
         let url = worktreeURL
-        async let leftBuffer: TextBuffer = makeBuffer(oldBytes, language)
-        async let rightSide: (TextBuffer, EditInfo?) = makeRightSide(newBytes, language, worktree: url, base: oldBytes)
+        async let leftBuffer: TextBuffer = makeBuffer(oldBytes, lexer)
+        async let rightSide: (TextBuffer, EditInfo?) = makeRightSide(newBytes, lexer, worktree: url, base: oldBytes)
         async let rawHunks: [Hunk]? = computeHunks(old: oldBytes, new: newBytes, ignoreWhitespace: request.ignoreWhitespace)
         let left = await leftBuffer
         let (right, editing) = await rightSide
@@ -828,16 +930,39 @@ enum DiffLoader {
         } else if let computed = await rawHunks {
             hunks = computed
         } else {
-            return finish(.message(L("Could not compute diff", "无法计算差异"), detail: request.path))
+            let doc = DiffDocument.message(L("Could not compute diff", "无法计算差异"), detail: request.path)
+            doc.isUnread = true
+            return finish(doc)
         }
         addInlineHighlights(&hunks, left: left.lines, right: right.lines, ignoreWhitespace: request.ignoreWhitespace)
 
-        let doc = DiffDocument(left: left, right: right, hunks: hunks, language: language)
+        let doc = DiffDocument(left: left, right: right, hunks: hunks, language: lexer)
         doc.editing = editing
+        if isSubmodule { markSubmodule(doc, request) }
         doc.note = note(hunks: hunks, old: oldData, new: newData, ignoreWhitespace: request.ignoreWhitespace)
         doc.leftFile = SideFile(oldData)
         doc.rightFile = SideFile(newData)
         return finish(doc)
+    }
+
+    /// A submodule on its own, as a plain file shows: the commit it is at, or was at in the commit `title` names.
+    private static func submodule(_ commit: Data, _ request: DiffRequest, title: String = "") async -> DiffDocument {
+        let doc = DiffDocument(left: .empty, right: await makeBuffer(commit, .plain), hunks: [], language: .plain, isPlainFile: true)
+        doc.rightTitle = title
+        markSubmodule(doc, request)
+        return doc
+    }
+
+    /// Where a file could be typed in, a submodule says why it cannot.
+    private static func markSubmodule(_ doc: DiffDocument, _ request: DiffRequest) {
+        doc.isSubmodule = true
+        switch request.source {
+        case .worktree, .file:
+            guard !doc.right.lines.isEmpty else { return }
+            doc.editing = EditInfo(readOnlyReason: L("The commit a submodule is at · read-only", "子模块所在的提交 · 只读"))
+        default:
+            return
+        }
     }
 
     /// Word-level highlights for the changed lines of each modified hunk (left alone above 200 lines a side).
@@ -915,8 +1040,10 @@ enum DiffLoader {
         return buffer
     }
 
-    /// Line-level hunks via `git diff --no-index` on the exact bytes being displayed, so the
+    /// Line-level hunks via `git diff --no-index` on the exact text being displayed, so the
     /// hunks always agree with the text on screen regardless of filters, renames or repo state.
+    /// Lines are the same when their text is: how they end shows nowhere, and the repository's own rules, which may have
+    /// git turn CRLF into LF, do not reach the scratch files (with them unheeded, every line showed as changed).
     /// Nil when git could not compare them.
     /// - Parameter environment: added to git's (tests give it settings of their own).
     static func computeHunks(old: Data?, new: Data?, ignoreWhitespace: Bool,
@@ -927,8 +1054,9 @@ enum DiffLoader {
         if HunkPatch.isUTF16(old) || HunkPatch.isUTF16(new) {
             old = Data(TextCodec.decode(old).utf8)
             new = Data(TextCodec.decode(new).utf8)
-            if old == new { return [] }
         }
+        (old, new) = (LineEndings.plain(old), LineEndings.plain(new))
+        if old == new { return [] }
         let id = UUID().uuidString
         let a = scratch.appendingPathComponent("\(id).a"), b = scratch.appendingPathComponent("\(id).b")
         defer {
@@ -945,8 +1073,11 @@ enum DiffLoader {
         // DiffCode shows these files as text. The user's own gitattributes still apply to them: without `--text` a
         // rule such as `*.a binary` (in common templates) has git call them binary, and a textconv driver would compare
         // something else than what is shown.
+        // Patience goes by the lines both versions have once. Histogram takes a line for rare that is so in the old one
+        // alone, and matched added code with old code it only looks like (#173); git's default matches brackets and blank
+        // lines across paragraphs more often, and `minimal` takes seconds for some large files.
         var args = ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "-U0",
-                    "--diff-algorithm=histogram"]
+                    "--diff-algorithm=patience"]
         if ignoreWhitespace { args.append("-w") }
         args += [a.lastPathComponent, b.lastPathComponent]
         guard let output = try? await Git.run(args, in: scratch, okStatuses: [0, 1], environment: environment) else { return nil }

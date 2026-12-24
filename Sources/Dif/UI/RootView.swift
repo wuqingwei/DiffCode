@@ -13,8 +13,9 @@ struct RootView: View {
         ZStack(alignment: .top) {
             GeometryReader { proxy in
                 // The projects as tabs (#64): the title bar's row, over every part.
-                let tabs = store.tabsHeight
-                let bounds = CGRect(x: 0, y: 0, width: proxy.size.width, height: max(0, proxy.size.height - tabs))
+                // Or their pictures (#148): a column at the left edge, beside every part.
+                let tabs = store.tabsHeight, rail = store.railWidth
+                let bounds = CGRect(x: 0, y: 0, width: max(0, proxy.size.width - rail), height: max(0, proxy.size.height - tabs))
                 let layout = WindowLayout.solve(store.settings.layout, shown: store.shownRegions, in: bounds,
                                                 sizes: store.settings.layoutSizes, header: store.titlebarHeight + 1)
                 ZStack(alignment: .topLeading) {
@@ -22,52 +23,19 @@ struct RootView: View {
                         .onChange(of: layout.rect(.viewer)) { _, rect in
                             if let rect { viewerFrame = rect }
                         }
-                        .offset(y: tabs)
+                        .offset(x: rail, y: tabs)
                     // Over the parts, not above them in a stack: what they hold can reach past their top, and would
                     // take the tabs' clicks.
                     if tabs > 0 {
                         ProjectTabRow().frame(height: store.titlebarHeight)
                     }
-                }
-            }
-
-            if let popup = store.popup {
-                PopupLayer(popup: popup)
-                    .transition(.opacity.animation(.easeOut(duration: 0.1)))
-                    .zIndex(10)
-            }
-
-            if let toast = store.toast {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        Text(toast)
-                            .font(.ui(size: 12.5, weight: .medium))
-                            .foregroundStyle(Color.difText)
-                        if let action = store.toastAction {
-                            Button {
-                                store.dismissToast()
-                                action.handler()
-                            } label: {
-                                Text(action.title)
-                                    .font(.ui(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(Color.difAccent)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                    if rail > 0 {
+                        ProjectRailColumn().frame(width: rail)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(0.3), radius: 12, y: 4))
-                    .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 1))
-                    .padding(.bottom, 28)
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                // Only a toast with a button takes clicks; a plain one never gets in the way of what is under it.
-                .allowsHitTesting(store.toastAction != nil)
-                .zIndex(20)
             }
+
+            WindowOverlays()
 
             if dropTargeted {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -106,6 +74,10 @@ struct RootView: View {
                             }
                         }
                         .placed(in: rect)
+                    }
+                    // Docked over the list and the viewer (#165).
+                    if let rect = layout.rect(.graph) {
+                        DockedGitGraph(project: project).placed(in: rect)
                     }
                     // Hidden, out of sight to the right of the window, the size it was.
                     let shown = layout.rect(.viewer) != nil
@@ -151,6 +123,51 @@ struct RootView: View {
     }
 }
 
+/// What floats over a window of any kind: the popup that is open, and the toast.
+struct WindowOverlays: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        if let popup = store.popup {
+            PopupLayer(popup: popup)
+                .transition(.opacity.animation(.easeOut(duration: 0.1)))
+                .zIndex(10)
+        }
+
+        if let toast = store.toast {
+            VStack {
+                Spacer()
+                HStack(spacing: 12) {
+                    Text(toast)
+                        .font(.ui(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                    if let action = store.toastAction {
+                        Button {
+                            store.dismissToast()
+                            action.handler()
+                        } label: {
+                            Text(action.title)
+                                .font(.ui(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(0.3), radius: 12, y: 4))
+                .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 1))
+                .padding(.bottom, 28)
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            // Only a toast with a button takes clicks; a plain one never gets in the way of what is under it.
+            .allowsHitTesting(store.toastAction != nil)
+            .zIndex(20)
+        }
+    }
+}
+
 /// The line between two parts of the window, which resizes the part on its far side from the viewer (#43).
 private struct LayoutDivider: View {
     let divider: WindowLayout.Divider
@@ -168,7 +185,8 @@ private struct LayoutDivider: View {
             }
             let base = start ?? divider.length
             if start == nil { start = base }
-            settings[size: divider.key] = divider.dragged(from: base, by: Double(translation)).rounded()
+            let length = divider.dragged(from: base, by: Double(translation)).rounded()
+            if divider.key == .graphHeight { store.dragGraph(to: length, from: base) } else { settings[size: divider.key] = length }
         }
         .frame(width: upright ? 1 : divider.line.width, height: upright ? divider.line.height : 1)
         .offset(x: divider.line.minX, y: divider.line.minY)

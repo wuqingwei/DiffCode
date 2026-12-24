@@ -3,6 +3,7 @@
 //! wherever an equivalent action exists.
 
 use crate::layout::Preset;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::git_flow::{finish_title, start_title};
@@ -10,7 +11,7 @@ use super::project::ProjectTab;
 use super::search::QuickOpenMode;
 use super::{ids, App, Popup};
 use crate::core::git_flow::Kind;
-use crate::core::lang::l;
+use crate::core::lang::{is_chinese, l, speaking};
 use crate::icons::Icon;
 use crate::input::{Event, Key, Modifiers};
 use crate::pane_tree::{PaneAxis, PaneDirection};
@@ -245,6 +246,10 @@ pub fn default_commands(app: &App) -> Vec<Command> {
         Command::new("project.openWindow", l("Open Folder in New Window…", "在新窗口中打开文件夹…"), Icon::FolderOpen, File, |a| {
             a.present_open_window()
         }),
+        // Not Ctrl+Alt+N, which types ń in Polish and ñ in US International (AltGr is Ctrl+Alt).
+        Command::new("file.compareText", l("Compare Text…", "比较文本…"), Icon::ArrowSwap, File, |a| a.present_text_comparison())
+            .key(Char('d'), CTRL_SHIFT),
+        Command::new("file.compareFolders", l("Compare Folders…", "比较文件夹…"), Icon::Folder, File, |a| a.present_folder_comparison()),
         Command::new("git.refresh", l("Refresh", "刷新"), Icon::ArrowClockwise, File, |a| a.refresh_current())
             .key(Char('y'), CTRL_ALT)
             .also(F(5), NONE),
@@ -279,6 +284,11 @@ pub fn default_commands(app: &App) -> Vec<Command> {
         Command::new("view.viewer", l("Diff (Show/Hide)", "diff（显示 / 隐藏）"), Icon::DocumentText, View, |a| a.toggle_viewer()),
         Command::new("view.maximize", l("Diff Only", "只看 diff"), Icon::ArrowMaximize, View, |a| a.toggle_maximize_viewer())
             .key(F(12), CTRL_SHIFT),
+        // Above Changes and the diff (#165), and the file tree beside Changes and Log (#167).
+        Command::new("view.graph", l("Pin or Unpin the Git Graph", "固定 / 取消固定 Git 树"), Icon::Pin, View, |a| a.toggle_graph()),
+        Command::new("view.treePlace", l("Move the File Tree: Sidebar / Tab Beside Changes", "切换文件树的位置：侧边栏 / 变更旁的标签"), Icon::Folder, View, |a| {
+            a.set_tree_in_list(!a.settings.tree_in_list)
+        }),
         // No key of its own, as on the Mac (where Cmd+W closes the window); in a terminal Ctrl+W takes back a word. One
         // can be given in Settings (#74).
         Command::new("view.closeFile", l("Close File", "关闭文件"), Icon::Dismiss, View, |a| a.close_viewer_file()),
@@ -322,6 +332,9 @@ pub fn default_commands(app: &App) -> Vec<Command> {
             a.settings.flat_list = !a.settings.flat_list;
             a.settings.save();
         }),
+        // The projects' list (#132), as its header's buttons do; during a search, what the search found.
+        Command::new("projects.expandAll", l("Expand All Projects", "全部展开项目"), Icon::ArrowExpandAll, View, |a| a.expand_all_projects()),
+        Command::new("projects.collapseAll", l("Collapse All Projects", "全部折叠项目"), Icon::ArrowCollapseAll, View, |a| a.collapse_all_projects()),
         Command::new("view.fontUp", l("Increase Font Size", "增大字号"), Icon::TextCaseTitle, View, |a| a.change_code_font_size(1.0))
             .key(Char('.'), CTRL_SHIFT)
             .sep(),
@@ -381,6 +394,8 @@ pub fn default_commands(app: &App) -> Vec<Command> {
             .key(Char(']'), CTRL_ALT),
         Command::new("nav.prevProject", l("Previous Project", "上一个项目"), Icon::ChevronRight, Navigate, |a| a.select_project_offset(-1))
             .key(Char('['), CTRL_ALT),
+        // No key of its own: one can be given in Settings (#155).
+        Command::new("nav.searchProjects", l("Search Projects…", "搜索项目…"), Icon::Search, Navigate, |a| a.search_projects()),
         // As in a browser, while the projects show as tabs (#64); else the keys go on to the view with the keyboard.
         Command::new("nav.nextTab", l("Next Project Tab", "下一个项目标签"), Icon::ArrowRight, Navigate, |a| a.select_tab_offset(1))
             .key(Key::PageDown, CTRL),
@@ -405,11 +420,19 @@ pub fn default_commands(app: &App) -> Vec<Command> {
         }),
         Command::new("git.reviewHead", l("Review Last Commit with AI", "用 AI 审查上次提交"), Icon::Search, Git, |a| a.review_last_commit()),
         Command::new("git.push", l("Push…", "推送…"), Icon::ArrowUp, Git, |a| a.push()).key(Char('k'), CTRL_SHIFT).sep(),
-        Command::new("git.pull", l("Update Project (Pull)", "更新项目 (拉取)"), Icon::ArrowDown, Git, |a| a.pull()),
+        Command::new("git.pull", l("Update Project (Pull)…", "更新项目 (拉取)…"), Icon::ArrowDown, Git, |a| {
+            if let Some(id) = a.selected {
+                a.ask_to_pull(None, id);
+            }
+        }),
         Command::new("git.fetch", l("Fetch", "获取远程更新"), Icon::ArrowSync, Git, |a| a.fetch()),
         Command::new("git.remotes", l("Manage Remotes…", "管理远程仓库…"), Icon::Globe, Git, |a| a.manage_remotes()),
         Command::new("git.newBranch", l("New Branch…", "新建分支…"), Icon::Branch, Git, |a| a.new_branch()),
         Command::new("git.renameBranch", l("Rename Current Branch…", "重命名当前分支…"), Icon::Edit, Git, |a| a.rename_current_branch()),
+        // The word as well where the title is Chinese: 标签 is a tab too, and "tag" is what is typed in Find Action (#158).
+        Command::new("git.newTag", l("New Tag…", "新建标签 (Tag)…"), Icon::Tag, Git, |a| a.new_tag_at_head()),
+        // As the IDE's Git ▸ Merge… (#133): pick a branch, tick git's options.
+        Command::new("git.merge", l("Merge…", "合并…"), Icon::Merge, Git, |a| a.show_merge_picker()),
         // Git Flow (#116): no menu bar here, so Find Action and the keymap list them under one prefix.
         Command::new("git.flow.init", flow_title(l("Initialize…", "初始化…")), Icon::BranchFork, Git, |a| a.init_git_flow()).sep(),
         Command::new("git.flow.start.feature", flow_title(start_title(Kind::Feature)), Icon::BranchFork, Git, |a| a.start_flow(Kind::Feature)),
@@ -531,12 +554,61 @@ fn terminal_keeps(key: Key, mods: Modifiers) -> bool {
     }
 }
 
+/// What the commands are called in English while the interface is Chinese: people know git's words ("push", "fetch").
+/// Empty in English, where that is the name on screen.
+pub fn english_titles(app: &App) -> HashMap<&'static str, String> {
+    if !is_chinese() {
+        return HashMap::new();
+    }
+    speaking(false, || default_commands(app)).into_iter().map(|c| (c.id, c.title)).collect()
+}
+
+/// How a search finds a command for what was typed (in lower case), by its name on screen or by its English one. Lower
+/// comes first: a name that begins with it, "Push…" before "Commit and Push…", then one in which a word does, "New Tag…"
+/// before "Staging Area", and of those alike the one on screen. With the English name where it was found by that, to be
+/// shown beside the other.
+pub fn found<'a>(typed: &str, title: &str, english: Option<&'a str>) -> Option<(usize, Option<&'a str>)> {
+    let shown = place(typed, title).map(|p| (p * 2, None));
+    let other = english.and_then(|name| place(typed, name).map(|p| (p * 2 + 1, Some(name))));
+    shown.into_iter().chain(other).min_by_key(|(place, _)| *place)
+}
+
+/// Where a name has what was typed: 0 where it begins with it, 1 where a word in it does, 2 only inside a word, None
+/// nowhere. Chinese sets no words apart, so there it always begins one.
+fn place(typed: &str, name: &str) -> Option<usize> {
+    let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let name = name.to_lowercase();
+    let hits = name.char_indices().map(|(at, _)| at).filter(|&at| name[at..].starts_with(typed));
+    hits.map(|at| match name[..at].chars().next_back() {
+        None => 0,
+        before if latin(before) && latin(typed.chars().next()) => 2,
+        _ => 1,
+    })
+    .min()
+}
+
+/// Whether a command is for this window: one comparing two texts (#135) has no project for most to act on.
+pub fn belongs(app: &App, id: &str) -> bool {
+    let compares = super::text_comparison::COMMANDS.contains(&id);
+    match app.folders {
+        Some(_) => compares || super::folder_comparison::COMMANDS.contains(&id),
+        None => compares || !app.compares_texts(),
+    }
+}
+
 /// Whether a command can run now; while it can't, its keys go on to the view with the keyboard.
 fn ready(app: &App, id: &str) -> bool {
+    if !belongs(app, id) {
+        return false;
+    }
     match id {
-        "nav.nextTab" | "nav.prevTab" => app.uses_tabs(),
+        "nav.nextTab" | "nav.prevTab" => app.has_project_tabs(),
+        "nav.searchProjects" => !app.projects.is_empty(),
         "nav.nextFileTab" | "nav.prevFileTab" => app.can_step_viewer_tabs(),
         "view.closeFile" => app.viewer.request.is_some(),
+        "view.graph" => app.available_regions().contains(&crate::layout::Region::Graph),
+        "projects.expandAll" => app.can_expand_all_projects(),
+        "projects.collapseAll" => app.can_collapse_all_projects(),
         "term.paneLeft" | "term.paneRight" | "term.paneUp" | "term.paneDown" | "term.nextPane" | "term.prevPane" => app.can_move_between_panes(),
         // Code folds where code shows: not in Markdown shown only as it reads.
         "view.foldBlock" | "view.unfoldBlock" | "view.foldAll" | "view.unfoldAll" => {
@@ -581,8 +653,10 @@ pub fn handle_shortcuts(app: &mut App, ui: &mut Ui) {
         return;
     }
     if double_shift(&mut app.last_shift, &event, Instant::now(), app.popup == Some(Popup::Dialog)) {
-        app.show_quick_open(QuickOpenMode::All);
-        ui.consume();
+        if belongs(app, "nav.everywhere") {
+            app.show_quick_open(QuickOpenMode::All);
+            ui.consume();
+        }
         return;
     }
     let Event::Key { key, mods, .. } = event else { return };
@@ -605,6 +679,9 @@ pub fn handle_shortcuts(app: &mut App, ui: &mut Ui) {
                 return;
             }
             ui.consume();
+            if app.is_comparison_window() {
+                return;
+            }
             app.undo_in_context();
             return;
         }

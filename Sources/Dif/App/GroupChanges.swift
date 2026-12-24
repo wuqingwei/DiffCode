@@ -97,7 +97,7 @@ extension AppStore {
         let paths = projects.map(\.key)
         let parents = projectParents
         let owners = projects.map { project in project.worktreeOf.flatMap { id in projects.firstIndex { $0.id == id } } }
-        return ProjectTree.rows(paths: paths, owners: owners).compactMap { row in
+        return ProjectTree.rows(paths: paths, owners: owners, order: projectReadingOrder).compactMap { row in
             let top = ProjectTree.ancestors(of: row.index, parents: parents).last ?? row.index
             guard let group = ProjectTree.group(of: paths[top], in: projectGroups), projectGroups[group] == folder else { return nil }
             return projects[row.index]
@@ -119,30 +119,28 @@ extension AppStore {
         }
     }
 
-    func groupRows(_ members: [GroupChangeTree.Member]) -> [ChangeRow] {
-        GroupChangeTree.rows(members: members, flat: settings.flatList, folded: groupFolded, filter: groupFilter)
+    /// What the group's list is made from.
+    func groupListingKey(_ folder: String, _ projects: [Project]) -> ListingKey {
+        ListingKey(parts: projects.map { project in
+            var part = project.changesPart
+            part.title = groupTitle(project, in: folder)
+            return part
+        }, flat: settings.flatList, filter: groupFilter, folded: groupFolded)
     }
 
-    /// Every row's tick: a file's own, or whether all, some or none of the files under a header or folder go in.
-    func groupInclusions(_ rows: [ChangeRow], members: [GroupChangeTree.Member]) -> [String: Inclusion] {
-        let byID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        // What each repository's list shows, worked out once rather than for every header and folder.
-        let shown = Dictionary(members.map { ($0.id, GroupChangeTree.visible($0.changes, filter: groupFilter)) },
-                               uniquingKeysWith: { first, _ in first })
-        var result: [String: Inclusion] = [:]
-        for row in rows {
-            guard let (id, own) = GroupChangeTree.split(row.id), let project = byID[id], let changes = shown[id] else {
-                result[row.id] = .off
-                continue
-            }
-            if let file = row.file {
-                result[row.id] = project.inclusion(file)
-                continue
-            }
-            let ticks = (own.map { ChangeTree.files(for: [$0], in: changes) } ?? changes).map(project.inclusion)
-            result[row.id] = ticks.isEmpty || ticks.allSatisfy { $0 == .off } ? .off : (ticks.allSatisfy { $0 == .on } ? .on : .mixed)
-        }
-        return result
+    func groupListing(_ members: [GroupChangeTree.Member]) -> ChangeListing {
+        ChangeListing(rows: GroupChangeTree.rows(members: members, flat: settings.flatList, folded: groupFolded, filter: groupFilter),
+                      files: members.map { FilesByPlace(changes: $0.changes, filter: groupFilter, split: true) })
+    }
+
+    /// A row's tick: a file's own, or whether all, some or none of the files under a header or folder go in. `members`
+    /// are the group's repositories, in the order of the listing's files.
+    func groupInclusion(_ row: ChangeRow, members: [Project], _ listing: ChangeListing) -> Inclusion {
+        guard let (id, own) = GroupChangeTree.split(row.id), let index = members.firstIndex(where: { $0.id == id }),
+              listing.files.indices.contains(index) else { return .off }
+        let project = members[index]
+        if let file = row.file { return project.inclusion(file) }
+        return listing.files[index].inclusion(of: own, file: project.inclusion)
     }
 
     /// A click on a group in the sidebar: the changes of all its repositories in the list column.
@@ -305,12 +303,20 @@ extension AppStore {
             rollback(parts[0].1, in: parts[0].0)
             return
         }
+        lookIntoSubmodules(parts) { [weak self] parts, notes in self?.askToRollBackInGroup(parts, notes: notes) }
+    }
+
+    private func askToRollBackInGroup(_ parts: [(project: Project, files: [FileChange])], notes: [String]) {
         let total = parts.reduce(0) { $0 + $1.1.count }
         var request = DialogRequest(style: .destructive, symbol: "arrow.uturn.backward",
                                     title: L("Roll back \(total) files in \(parts.count) repositories?", "回滚 \(parts.count) 个仓库里的 \(total) 个文件？"),
                                     confirmTitle: L("Roll Back", "回滚"))
         request.message = L("Their local changes will be discarded. ⌘Z brings all of them back.",
                             "这些文件的本地修改会被丢弃，可以用 ⌘Z 一次全部撤销。")
+        if parts.contains(where: { $0.files.contains { $0.isSubmodule && $0.kind != .added } }) {
+            request.message += " " + L("Submodules go back to the commits recorded in their repositories.", "子模块会回到所在仓库记录的提交。")
+        }
+        for note in notes { request.message += "\n\n" + note }
         request.items = repositoryItems(parts)
         request.onConfirm = { [weak self] in self?.rollbackNow(parts) }
         ask(request)
@@ -427,6 +433,7 @@ extension AppStore {
                 }
                 project.invalidateFiles()
                 project.logStale = true
+                project.graphStale = true
                 project.refresh()
             }
             if undone > 0, let message = commits.first?.result.message,

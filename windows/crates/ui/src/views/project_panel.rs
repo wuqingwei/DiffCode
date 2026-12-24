@@ -1,12 +1,17 @@
-//! The middle column: a project's local changes (or a comparison, or a stash), or its commit log.
+//! The middle column: a project's local changes (or a comparison, or a stash), its commit log, or with the setting on,
+//! its files (#167).
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::commit_panel;
 use super::components::{self, ListView, ViewState};
+use super::file_tree;
+use crate::app::branch_actions::side_items;
 use crate::app::change_tree::{self, ChangeRow, RowKind};
 use crate::app::edits::{can_delete, can_rollback};
+use crate::app::listing::{FilesByPlace, Listing, ListingKey, ListingPart};
+use crate::app::patch_actions::PatchSource;
 use crate::app::project::{CompareCounts, Comparison, ProjectId, ProjectTab};
 use crate::app::settings::{AuthorAvatars, LogDetails};
 use crate::app::{ids, App, MenuItem, PlatformRequest};
@@ -38,22 +43,23 @@ pub fn project_panel(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &
     tabs(app, ui, id, tabs_rect);
     ui.hline(area.x, area.y, area.w, t.hairline);
     area.take_top(1.0);
-    let Some(p) = app.project(id) else { return };
-    match p.tab {
-        ProjectTab::Changes if p.comparison.is_some() => comparison_list(app, vs, ui, platform, id, area),
-        ProjectTab::Changes => changes_list(app, vs, ui, platform, id, area),
-        ProjectTab::Log => log_panel(app, vs, ui, platform, id, area),
+    let comparing = app.project(id).is_some_and(|p| p.comparison.is_some());
+    match app.tab_on_top(id) {
+        Some(ProjectTab::Changes) if comparing => comparison_list(app, vs, ui, platform, id, area),
+        Some(ProjectTab::Changes) => changes_list(app, vs, ui, platform, id, area),
+        Some(ProjectTab::Log) => log_panel(app, vs, ui, platform, id, area),
+        None => ui.clipped(area, |ui| file_tree::file_tree(app, vs, ui, platform, area)),
     }
 }
 
 // MARK: - Tabs
 
-/// The top row: the two tabs, then the list's own buttons. With little room it sheds the buttons that have a
-/// shortcut elsewhere, least needed first.
+/// The top row: the two tabs, and the files' when they are one (#167), then the list's own buttons. With little room it
+/// sheds the buttons that have a shortcut elsewhere, least needed first.
 fn tabs(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
     let t = ui.theme;
+    let tab = app.tab_on_top(id);
     let Some(p) = app.project(id) else { return };
-    let tab = p.tab;
     let comparing = p.comparison.is_some();
     let count = if comparing { p.compare_changes.len() } else { p.changed_files().len() };
     let refreshing = p.is_refreshing;
@@ -68,12 +74,22 @@ fn tabs(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
     let tabs_stop = if hosts { right - super::layout_switches::width(app, ui, true) - t.s(4.0) } else { rect.right() };
     ui.push_clip(Rect::new(rect.x, rect.y, (tabs_stop - rect.x).max(0.0), rect.h));
     let (changes_keys, log_keys) = (app.shortcut_label("view.changes"), app.shortcut_label("view.log"));
-    if tab_button(ui, &mut x, cy, &changes, Some(count), &changes_keys, tab == ProjectTab::Changes) {
+    // Three tabs stand closer, so that the buttons still fit beside them in a list of the usual width.
+    let three = app.settings.tree_in_list;
+    let (pad, gap) = if three { (TIGHT_TAB_PAD, 2.0) } else { (TAB_PAD, 4.0) };
+    if padded_tab_button(ui, &mut x, cy, &changes, Some(count), &changes_keys, tab == Some(ProjectTab::Changes), pad) {
         app.set_tab(ProjectTab::Changes);
     }
-    x += t.s(4.0);
-    if tab_button(ui, &mut x, cy, &log, None, &log_keys, tab == ProjectTab::Log) {
+    x += t.s(gap);
+    if padded_tab_button(ui, &mut x, cy, &log, None, &log_keys, tab == Some(ProjectTab::Log), pad) {
         app.set_tab(ProjectTab::Log);
+    }
+    if three {
+        x += t.s(gap);
+        let keys = app.shortcut_label("view.files");
+        if padded_tab_button(ui, &mut x, cy, &l("Files", "文件"), None, &keys, tab.is_none(), pad) {
+            app.focus_tree();
+        }
     }
     ui.pop_clip();
 
@@ -90,7 +106,7 @@ fn tabs(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
         *right -= t.s(4.0);
         r
     };
-    if all {
+    if all && tab.is_some() {
         let flat = app.settings.flat_list;
         let r = next(&mut right);
         let icon = if flat { Icon::List } else { Icon::TextBulletListTree };
@@ -98,7 +114,7 @@ fn tabs(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
             app.settings.flat_list = !app.settings.flat_list;
             app.settings.save();
         }
-        if tab == ProjectTab::Changes {
+        if tab == Some(ProjectTab::Changes) {
             let r = next(&mut right);
             if icon_button(ui, Id::new("tab-stashes"), r, Icon::Archive, &l("Stashes…", "Stash 列表…"), true, false).clicked {
                 app.show_stashes();
@@ -114,33 +130,42 @@ fn tabs(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
             app.refresh_current();
         }
     }
-    if all && tab == ProjectTab::Changes && !comparing {
-        let targets: Vec<FileChange> = app.selected_changes(id).into_iter().filter(can_rollback).collect();
+    if all && tab == Some(ProjectTab::Changes) && !comparing {
         let r = next(&mut right);
-        if icon_button(ui, Id::new("tab-rollback"), r, Icon::ArrowUndo, &l("Rollback… (Ctrl+Alt+Z)", "回滚… (Ctrl+Alt+Z)"), !targets.is_empty(), false).clicked {
+        if icon_button(ui, Id::new("tab-rollback"), r, Icon::ArrowUndo, &l("Rollback… (Ctrl+Alt+Z)", "回滚… (Ctrl+Alt+Z)"), app.can_rollback_selection(id), false).clicked {
+            let targets = app.selected_changes(id).into_iter().filter(can_rollback).collect();
             app.rollback(targets, id, true);
         }
     }
 }
 
-/// How wide `tab_button` draws a tab.
-pub(super) fn tab_width(ui: &mut Ui, title: &str, count: Option<usize>, selected: bool) -> f32 {
+/// The room beside a tab's title (unscaled), and what it is with three of them.
+const TAB_PAD: f32 = 9.0;
+const TIGHT_TAB_PAD: f32 = 7.0;
+
+/// How wide `padded_tab_button` draws a tab.
+fn tab_width(ui: &mut Ui, title: &str, count: Option<usize>, selected: bool, pad: f32) -> f32 {
     let t = ui.theme;
     let font = t.font_w(12.0, if selected { Weight::Semibold } else { Weight::Medium });
     let count_font = t.font_w(10.5, Weight::Semibold);
     let title_w = ui.text_width(title, font).ceil();
     let count_w = count.filter(|c| *c > 0).map(|c| ui.text_width(&c.to_string(), count_font).ceil() + t.s(5.0)).unwrap_or(0.0);
-    t.s(9.0) * 2.0 + title_w + count_w
+    t.s(pad) * 2.0 + title_w + count_w
 }
 
 pub(super) fn tab_button(ui: &mut Ui, x: &mut f32, cy: f32, title: &str, count: Option<usize>, shortcut: &str, selected: bool) -> bool {
+    padded_tab_button(ui, x, cy, title, count, shortcut, selected, TAB_PAD)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn padded_tab_button(ui: &mut Ui, x: &mut f32, cy: f32, title: &str, count: Option<usize>, shortcut: &str, selected: bool, pad: f32) -> bool {
     let t = ui.theme;
     let font = t.font_w(12.0, if selected { Weight::Semibold } else { Weight::Medium });
     let count_font = t.font_w(10.5, Weight::Semibold);
     let title_w = ui.text_width(title, font).ceil();
     let count_text = count.filter(|c| *c > 0).map(|c| c.to_string());
     let count_w = count_text.as_ref().map(|c| ui.text_width(c, count_font).ceil() + t.s(5.0)).unwrap_or(0.0);
-    let w = tab_width(ui, title, count, selected);
+    let w = tab_width(ui, title, count, selected, pad);
     let h = t.s(24.0);
     let rect = Rect::new(*x, cy - h / 2.0, w, h);
     let r = ui.interact(Id::new("tab").with(title), rect);
@@ -149,7 +174,7 @@ pub(super) fn tab_button(ui: &mut Ui, x: &mut f32, cy: f32, title: &str, count: 
     } else if r.hovered {
         ui.round(rect, t.s(6.0), t.hover);
     }
-    let tx = rect.x + t.s(9.0);
+    let tx = rect.x + t.s(pad);
     ui.label_with(Rect::new(tx, rect.y, title_w + 1.0, h), title, font, if selected { t.text } else { t.text2 }, Align::Left, Overflow::Clip);
     if let Some(c) = count_text {
         ui.label_with(
@@ -186,6 +211,23 @@ pub(super) fn draw_change_row(
     rect: Rect,
     show_directory: bool,
     tick: Option<(Inclusion, bool)>,
+    clicks: &mut RowClicks,
+) {
+    draw_file_row(ui, list, row, index, rect, show_directory, tick, false, clicks);
+}
+
+/// `between_folders`: two folders compared (#146), where a file only one of them has was not deleted or added, and its
+/// group says where it is.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_file_row(
+    ui: &mut Ui,
+    list: Id,
+    row: &ChangeRow,
+    index: usize,
+    rect: Rect,
+    show_directory: bool,
+    tick: Option<(Inclusion, bool)>,
+    between_folders: bool,
     clicks: &mut RowClicks,
 ) {
     let t = ui.theme;
@@ -278,15 +320,17 @@ pub(super) fn draw_change_row(
             components::file_icon(ui, Rect::new(x, rect.y, t.s(17.0), rect.h), &change.path, 12.0);
             x += t.s(17.0) + gap;
             // The end of the row: the counts and the status letter.
-            let letter_w = t.s(14.0);
-            ui.label_with(Rect::new(right - letter_w, rect.y, letter_w, rect.h), change.kind.letter(), t.font_w(10.5, Weight::Bold), t.status(Some(change.kind)), Align::Center, Overflow::Clip);
+            let letter_w = if between_folders { 0.0 } else { t.s(14.0) };
+            if !between_folders {
+                ui.label_with(Rect::new(right - letter_w, rect.y, letter_w, rect.h), change.kind.letter(), t.font_w(10.5, Weight::Bold), t.status(Some(change.kind)), Align::Center, Overflow::Clip);
+            }
             let stats = components::stat_badge(ui, right - letter_w - t.s(4.0), cy, change.additions, change.deletions, 10.5);
             let end = stats - gap;
             let font = t.font(12.5);
             let name = change.name();
             let w = ui.text_width(name, font).ceil().min((end - x).max(0.0));
             let layout = ui.label_with(Rect::new(x, rect.y, w + 1.0, rect.h), name, font, t.status(Some(change.kind)), Align::Left, Overflow::EllipsisMiddle);
-            if change.kind == ChangeKind::Deleted {
+            if change.kind == ChangeKind::Deleted && !between_folders {
                 ui.hline(x, cy, layout.size().w, t.status(Some(ChangeKind::Deleted)).alpha(0.7));
             }
             x += w + gap;
@@ -426,7 +470,7 @@ pub(super) fn index_share_tip(share: IndexShare) -> String {
 }
 
 /// ← collapses (or moves to the parent row), → expands, Enter opens; shared by the lists of changed files.
-fn tree_key(key: Key, row: Option<&ChangeRow>, rows: &[ChangeRow], collapsed: &mut HashSet<String>) -> Option<TreeKey> {
+pub(super) fn tree_key(key: Key, row: Option<&ChangeRow>, rows: &[ChangeRow], collapsed: &mut HashSet<String>) -> Option<TreeKey> {
     match key {
         Key::Left => {
             let row = row?;
@@ -458,13 +502,13 @@ fn tree_key(key: Key, row: Option<&ChangeRow>, rows: &[ChangeRow], collapsed: &m
     }
 }
 
-enum TreeKey {
+pub(super) enum TreeKey {
     Handled,
     Select(String),
     Open,
 }
 
-fn toggle_collapsed(collapsed: &mut HashSet<String>, row: &ChangeRow) {
+pub(super) fn toggle_collapsed(collapsed: &mut HashSet<String>, row: &ChangeRow) {
     if row.file().is_some() {
         return;
     }
@@ -496,13 +540,16 @@ fn changes_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut d
         commit_panel::commit_panel(app, vs, ui, platform, id, bottom, column_h, None);
     }
     let Some(p) = app.project(id) else { return };
-    if let Some(operation) = p.status.operation {
-        let h = t.s(52.0);
-        let banner = area.take_top(h);
-        operation_banner(app, ui, id, operation, banner.inset_by(t.s(8.0), t.s(8.0), t.s(8.0), 0.0));
-    } else if p.status.upstream.is_some() && (p.status.ahead > 0 || p.status.behind > 0) {
-        let bar = area.take_top(t.s(42.0));
-        sync_bar(app, ui, id, bar.inset_by(t.s(8.0), t.s(8.0), t.s(8.0), 0.0));
+    let operation = p.status.operation;
+    let has_banner = operation.is_some() || (p.status.upstream.is_some() && (p.status.ahead > 0 || p.status.behind > 0));
+    let banner_h = t.s(if operation.is_some() { 52.0 } else { 42.0 });
+    // Not over the commit box, in a list too low for more than that.
+    if has_banner && area.h >= banner_h {
+        let banner = area.take_top(banner_h).inset_by(t.s(8.0), t.s(8.0), t.s(8.0), 0.0);
+        match operation {
+            Some(operation) => operation_banner(app, ui, id, operation, banner),
+            None => sync_bar(app, ui, id, banner),
+        }
     }
     let Some(p) = app.project(id) else { return };
     if p.changes().len() > 8 || !p.filter.text.is_empty() {
@@ -538,43 +585,30 @@ fn changes_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut d
         }
         return;
     }
-    let rows = change_tree::rows(p.changes(), app.settings.flat_list, &p.collapsed, &p.filter.text, true);
+    let list_id = ids::list();
+    let key = listing_key(app, id, p.status.version(), &p.collapsed, &p.filter.text);
+    let listing = vs.listing(list_id.with(("changes", id)), key, |key| file_listing(p.changes(), key, true));
+    let rows = &listing.rows;
     if rows.is_empty() {
         components::empty_state(ui, area, Icon::Filter, &l("No files match", "没有匹配的文件"), "");
         return;
     }
-    // Each row's tick: a file's own, or for a folder or group whether all, some or none of the files under it go in.
-    let visible = app.visible_changes(id);
-    let ticks: Vec<Inclusion> = rows
-        .iter()
-        .map(|row| match row.file() {
-            Some(file) => p.inclusion(file),
-            None => {
-                let files = change_tree::files_for(&HashSet::from([row.id.clone()]), &visible);
-                let states: Vec<Inclusion> = files.iter().map(|f| p.inclusion(f)).collect();
-                if states.iter().all(|s| *s == Inclusion::Off) {
-                    Inclusion::Off
-                } else if states.iter().all(|s| *s == Inclusion::On) {
-                    Inclusion::On
-                } else {
-                    Inclusion::Mixed
-                }
-            }
-        })
-        .collect();
-    let row_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    // A row's tick: a file's own, or for a folder or group whether all, some or none of the files under it go in.
+    let tick = |row: &ChangeRow| match row.file() {
+        Some(file) => p.inclusion(file),
+        None => listing.files[0].inclusion(Some(&row.id), p.changes(), |c| p.inclusion(c)),
+    };
     let selected = p.selected_change_id.clone();
     let multi = p.selected_change_ids.clone();
     let flat = app.settings.flat_list;
     let staging = p.staging();
     let mut clicks = RowClicks::default();
     let row_h = t.s(24.0);
-    let list_id = ids::list();
-    let view = ListView::new(list_id, area, row_h, &row_ids, selected.as_deref()).multi(&multi).draggable();
+    let view = ListView::new(list_id, area, row_h, &listing.ids, selected.as_deref()).multi(&multi).draggable().steady();
     let result = components::list(ui, vs.list(list_id.with(("changes", id))), view, |ui, i, r, _, _| {
-        draw_change_row(ui, list_id, &rows[i], i, r, flat, Some((ticks[i], staging)), &mut clicks);
+        draw_change_row(ui, list_id, &rows[i], i, r, flat, Some((tick(&rows[i]), staging)), &mut clicks);
     });
-    hover_tip(ui, vs, area, row_h, &rows, list_id.with(("changes", id)), !staging);
+    hover_tip(ui, vs, area, row_h, rows, list_id.with(("changes", id)), !staging);
 
     let mut selection_changed = false;
     if let Some(p) = app.project_mut(id) {
@@ -591,7 +625,7 @@ fn changes_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut d
     }
     if let Some(i) = clicks.tick {
         // A partly ticked file or folder becomes wholly ticked, as a mixed checkbox does.
-        let files = change_tree::files_for(&HashSet::from([rows[i].id.clone()]), &app.visible_changes(id));
+        let files = change_tree::files_for(&HashSet::from([rows[i].id.clone()]), app.visible_changes(id));
         if let Some(p) = app.project(id) {
             if !files.is_empty() {
                 let all_on = files.iter().all(|f| p.inclusion(f) == Inclusion::On);
@@ -649,7 +683,7 @@ fn changes_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut d
             }
             _ => {
                 let Some(p) = app.project_mut(id) else { return };
-                match tree_key(key, row, &rows, &mut p.collapsed) {
+                match tree_key(key, row, rows, &mut p.collapsed) {
                     Some(TreeKey::Select(s)) => {
                         p.selected_change_id = Some(s);
                         app.change_selection_changed(id);
@@ -668,6 +702,23 @@ fn changes_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut d
             ui.consume();
         }
     }
+}
+
+/// What one repository's list is made from: files of the value numbered `version`.
+fn listing_key(app: &App, id: ProjectId, version: u64, collapsed: &HashSet<String>, filter: &str) -> ListingKey {
+    let staging = app.project(id).is_some_and(|p| p.staging());
+    ListingKey {
+        parts: vec![ListingPart { project: id, version, staging, title: String::new(), collapsed: collapsed.clone() }],
+        flat: app.settings.flat_list,
+        filter: filter.to_string(),
+        folded: HashSet::new(),
+        chinese: crate::core::lang::is_chinese(),
+    }
+}
+
+fn file_listing(changes: &[FileChange], key: &ListingKey, split: bool) -> Listing {
+    let rows = change_tree::rows(changes, key.flat, &key.parts[0].collapsed, &key.filter, split);
+    Listing::new(rows, vec![FilesByPlace::new(changes, &key.filter, split)])
 }
 
 /// A tooltip for the row under the pointer (the file's path, or where it was renamed from).
@@ -722,6 +773,15 @@ fn add_ignore_items(app: &App, id: ProjectId, row: &ChangeRow, items: &mut Vec<M
     }
 }
 
+/// "Create Patch…" and "Copy as Patch" (#141) for whatever the menu applies to.
+pub(super) fn add_patch_items(app: &App, id: ProjectId, changes: Vec<FileChange>, items: &mut Vec<MenuItem>) {
+    let source = PatchSource::Changes(changes);
+    if source.count() > 0 {
+        items.extend(app.patch_items(source, id));
+        items.push(MenuItem::separator());
+    }
+}
+
 pub(super) fn reveal_items(app: &App, id: ProjectId, path: &str, items: &mut Vec<MenuItem>) {
     let Some(p) = app.project(id) else { return };
     let full = crate::core::diff::join_repo_path(&p.url, path);
@@ -748,10 +808,7 @@ fn change_menu(app: &mut App, id: ProjectId, row: &ChangeRow) -> Vec<MenuItem> {
         let path = file.path.clone();
         items.push(MenuItem::new(l("Mark as Resolved", "标记为已解决"), move |app| app.mark_resolved(path, id)));
         items.push(MenuItem::separator());
-        let path = file.path.clone();
-        items.push(MenuItem::new(l("Keep HEAD’s Version", "保留 HEAD 的版本"), move |app| app.take_side(crate::core::remote::ConflictSide::Ours, path, id)));
-        let path = file.path.clone();
-        items.push(MenuItem::new(l("Take Incoming Version", "采用传入的版本"), move |app| app.take_side(crate::core::remote::ConflictSide::Theirs, path, id)));
+        items.extend(side_items(file, id));
         items.push(MenuItem::separator());
         reveal_items(app, id, &file.path, &mut items);
         return items;
@@ -773,14 +830,21 @@ fn change_menu(app: &mut App, id: ProjectId, row: &ChangeRow) -> Vec<MenuItem> {
             items.push(MenuItem::new(l("Show History", "查看历史"), move |app| app.show_history_of_path(&path, id)));
         }
         items.push(MenuItem::separator());
+        // Added since it was in conflict, which git takes for resolved: until the merge is done, that can be changed.
+        if file.conflict.is_some() {
+            items.extend(side_items(file, id));
+            items.push(MenuItem::separator());
+        }
         let mut edits = Vec::new();
         add_edit_items(app, id, row, &mut edits);
         items.extend(edits);
         add_ignore_items(app, id, row, &mut items);
+        add_patch_items(app, id, app.edit_targets(&row.id, id), &mut items);
         reveal_items(app, id, &file.path, &mut items);
     } else {
         add_edit_items(app, id, row, &mut items);
         add_ignore_items(app, id, row, &mut items);
+        add_patch_items(app, id, app.edit_targets(&row.id, id), &mut items);
         let r = row.clone();
         items.push(MenuItem::new(if row.expanded { l("Collapse", "折叠") } else { l("Expand", "展开") }, move |app| {
             if let Some(p) = app.project_mut(id) {
@@ -825,7 +889,8 @@ fn banner_width(ui: &mut Ui, title: &str) -> f32 {
 }
 
 /// How far the branch is from its upstream, at the top of the Changes list (#35) and of the Log (#61): commits to push,
-/// commits to pull (as of the last fetch), and the buttons for each. Shown only while there is something to do.
+/// commits to pull (as of the last fetch), and the buttons for each. Shown only while there is something to do. Pull is
+/// there whenever the bar is: whether there is something to pull, only a fetch can tell (#171).
 fn sync_bar(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
     let t = ui.theme;
     let Some(p) = app.project(id) else { return };
@@ -844,20 +909,19 @@ fn sync_bar(app: &mut App, ui: &mut Ui, id: ProjectId, rect: Rect) {
         let push = l("Push", "推送");
         right -= banner_width(ui, &push);
         if banner_button(ui, Id::new("sync-push"), right, cy, &push, true, !busy, "").0 {
-            app.push_project(id);
+            app.push_from_panel(id);
             return;
         }
         right -= t.s(6.0);
     }
-    if behind > 0 {
-        let pull = l("Pull", "拉取");
-        right -= banner_width(ui, &pull);
-        if banner_button(ui, Id::new("sync-pull"), right, cy, &pull, ahead == 0, !busy, "").0 {
-            app.pull_project(id, PullMode::Configured, false);
-            return;
-        }
-        right -= t.s(6.0);
+    let pull = l("Pull", "拉取");
+    right -= banner_width(ui, &pull);
+    let tip = if behind == 0 { l("Fetches, and pulls what is new", "先获取，有新提交就拉取") } else { String::new() };
+    if banner_button(ui, Id::new("sync-pull"), right, cy, &pull, ahead == 0, !busy, &tip).0 {
+        app.pull_project(id, PullMode::Configured, false);
+        return;
     }
+    right -= t.s(6.0);
     // "↑2 to push  ↓1 to pull", then the upstream as far as there is room.
     let bold = t.font_w(11.5, Weight::Semibold);
     let mut counts = Vec::new();
@@ -1169,28 +1233,29 @@ fn comparison_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mu
         }
         return;
     }
-    let rows = change_tree::rows(&p.compare_changes, app.settings.flat_list, &p.compare_collapsed, &p.filter.text, true);
+    let list_id = ids::list();
+    let memory = list_id.with(("compare", id));
+    let key = listing_key(app, id, p.compare_changes.version(), &p.compare_collapsed, &p.filter.text);
+    let listing = vs.listing(memory, key, |key| file_listing(&p.compare_changes, key, true));
+    let rows = &listing.rows;
     if rows.is_empty() {
         components::empty_state(ui, area, Icon::Filter, &l("No files match", "没有匹配的文件"), "");
         return;
     }
-    let row_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let selected = p.compare_selected_id.clone();
     let flat = app.settings.flat_list;
     let mut clicks = RowClicks::default();
     let row_h = t.s(24.0);
-    let list_id = ids::list();
-    let memory = list_id.with(("compare", id));
     // Only a comparison with the working tree has its files on disk to drag out.
     let on_disk = p.comparison.as_ref().is_none_or(|c| c.head().is_none());
-    let mut view = ListView::new(list_id, area, row_h, &row_ids, selected.as_deref());
+    let mut view = ListView::new(list_id, area, row_h, &listing.ids, selected.as_deref());
     if on_disk {
         view = view.draggable();
     }
     let result = components::list(ui, vs.list(memory), view, |ui, i, r, _, _| {
         draw_change_row(ui, list_id, &rows[i], i, r, flat, None, &mut clicks);
     });
-    hover_tip(ui, vs, area, row_h, &rows, memory, false);
+    hover_tip(ui, vs, area, row_h, rows, memory, false);
     let mut changed = false;
     if let Some(p) = app.project_mut(id) {
         if let Some(sel) = result.select.clone() {
@@ -1236,7 +1301,7 @@ fn comparison_list(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mu
             had
         } else {
             let Some(p) = app.project_mut(id) else { return };
-            match tree_key(key, index.map(|i| &rows[i]), &rows, &mut p.compare_collapsed) {
+            match tree_key(key, index.map(|i| &rows[i]), rows, &mut p.compare_collapsed) {
                 Some(TreeKey::Select(s)) => {
                     p.compare_selected_id = Some(s);
                     app.compare_selection_changed(id);
@@ -1384,7 +1449,18 @@ fn log_panel(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn 
         let (inc, exc) = (&range.include_title, &range.exclude_title);
         let headline = range.heading.clone().unwrap_or_else(|| lf!("Commits only on {inc}, not on {exc}", "只在 {inc} 上、不在 {exc} 上的提交"));
         let tx = x + s + t.s(6.0);
-        ui.label_with(Rect::new(tx, bar.y + t.s(4.0), (close.x - t.s(4.0) - tx).max(0.0), t.s(18.0)), &headline, t.font_w(11.5, Weight::Medium), t.accent, Align::Left, Overflow::EllipsisMiddle);
+        // A push that is not the plain one (#143) goes from here, asked about again.
+        let mut right = close.x;
+        if let Some((local, target)) = range.push.clone() {
+            let push = l("Push", "推送");
+            let busy = p.activity.is_some();
+            right -= banner_width(ui, &push) + t.s(4.0);
+            if banner_button(ui, Id::new("range-push"), right, bar.y + t.s(14.0), &push, true, !busy, "").0 {
+                app.push_to(local, target, id);
+                return;
+            }
+        }
+        ui.label_with(Rect::new(tx, bar.y + t.s(4.0), (right - t.s(4.0) - tx).max(0.0), t.s(18.0)), &headline, t.font_w(11.5, Weight::Medium), t.accent, Align::Left, Overflow::EllipsisMiddle);
         let c = ui.interact(Id::new("range-close"), close);
         if c.hovered {
             ui.round(close, t.s(8.0), t.accent.alpha(0.15));
@@ -1764,6 +1840,8 @@ fn ref_chips(ui: &mut Ui, labels: &[RefLabel], x: f32, cy: f32, end: f32, gap: f
         // Not even the first fits whole: it is shortened, when there is room for a few letters.
         let room = end - x - more_width(ui, 1);
         if room >= t.s(30.0) {
+            // Without its remotes it may fit after all, and needs no more than its name.
+            let room = room.min(ui.text_width(&labels[0].name, t.font_w(10.0, Weight::Semibold)).ceil() + t.s(10.0));
             ref_chip(ui, cx, cy, &labels[0], room);
             chips.push((Rect::new(cx, cy - h / 2.0, room, h), vec![labels[0].clone()]));
             cx += room + gap;
@@ -1992,15 +2070,16 @@ fn commit_detail(app: &mut App, vs: &mut ViewState, ui: &mut Ui, id: ProjectId, 
     }
 
     let Some(p) = app.project(id) else { return };
-    let rows = change_tree::rows(&p.commit_files, app.settings.flat_list, &p.commit_collapsed, "", false);
-    let row_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let list_id = ids::log_files();
+    let memory = list_id.with(("files", id));
+    let key = listing_key(app, id, p.commit_files.version(), &p.commit_collapsed, "");
+    let listing = vs.listing(memory, key, |key| file_listing(&p.commit_files, key, false));
+    let rows = &listing.rows;
     let selected = p.selected_commit_file_id.clone();
     let flat = app.settings.flat_list;
     let mut clicks = RowClicks::default();
     let row_h = t.s(24.0);
-    let list_id = ids::log_files();
-    let memory = list_id.with(("files", id));
-    let view = ListView::new(list_id, area, row_h, &row_ids, selected.as_deref());
+    let view = ListView::new(list_id, area, row_h, &listing.ids, selected.as_deref());
     let result = components::list(ui, vs.list(memory), view, |ui, i, r, _, _| {
         draw_change_row(ui, list_id, &rows[i], i, r, flat, None, &mut clicks);
     });

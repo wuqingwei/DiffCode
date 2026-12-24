@@ -38,7 +38,7 @@ extension AppStore {
         project.logStale = true
         project.refresh()
         if project.tab == .log { project.loadLog(reset: true) }
-        if popup == .gitGraph, gitGraph.projectID == project.id { gitGraph.reload() }
+        if popup == .gitGraph || graphIsOpen, gitGraph.projectID == project.id { gitGraph.reload() }
     }
 
     /// What to try when git could not reach or sign in to a remote.
@@ -74,17 +74,29 @@ extension AppStore {
                 showToast(L("\(ref.shortName) is already checked out", "已经在 \(ref.shortName) 上"))
                 return
             }
-            switchTo(ref.shortName, in: project) { try await Git.switchBranch(ref.shortName, in: project.url) }
+            Task { @MainActor [weak self] in
+                let worktrees = await Git.worktrees(in: project.url)
+                guard let self else { return }
+                // Git checks a branch out in one work tree at a time (#131): there, it is the other one.
+                if let there = Git.worktree(holding: ref.name, in: worktrees, except: project.url) {
+                    self.goToWorktree(there, branch: ref.shortName)
+                    return
+                }
+                self.switchTo(ref.shortName, in: project) { try await Git.switchBranch(ref.shortName, in: project.url) }
+            }
         case .remote:
             // "origin/feature/x" becomes "feature/x".
             let local = ref.shortName.split(separator: "/", maxSplits: 1).dropFirst().first.map(String.init) ?? ref.shortName
             Task { @MainActor [weak self] in
                 let refs = (try? await Git.refs(in: project.url)) ?? []
+                let worktrees = await Git.worktrees(in: project.url)
                 guard let self else { return }
                 if let existing = refs.first(where: { $0.kind == .local && $0.shortName == local }) {
                     if existing.upstream == ref.shortName {
                         if existing.isHead {
                             self.showToast(L("\(local) is already checked out", "已经在 \(local) 上"))
+                        } else if let there = Git.worktree(holding: existing.name, in: worktrees, except: project.url) {
+                            self.goToWorktree(there, branch: local)
                         } else {
                             self.switchTo(local, in: project) { try await Git.switchBranch(local, in: project.url) }
                         }
@@ -99,6 +111,28 @@ extension AppStore {
         case .tag:
             checkoutRevision(ref.target, title: ref.shortName, in: project)
         }
+    }
+
+    /// A branch to check out is checked out in another work tree of the repository, which git refuses (#131): that
+    /// work tree's project is shown instead, added to the list if it was not there.
+    func goToWorktree(_ url: URL, branch: String) {
+        closeGitGraph()
+        if let found = projects.first(where: { Git.sameFolder($0.url, url) }) {
+            select(found)
+            showToast(L("\(branch) is checked out in the work tree \(found.name): here it is", "\(branch) 已在 worktree「\(found.name)」里检出，已切换过去"))
+            return
+        }
+        let name = url.lastPathComponent
+        if url.isSSH {
+            let project = Project(url: url)
+            addInstalled(project)
+            select(project)
+            persistProjects()
+            lookInside([project])
+        } else {
+            addProjects([url])
+        }
+        showToast(L("\(branch) is checked out in the work tree \(name): added and opened", "\(branch) 已在 worktree「\(name)」里检出，已添加并切换过去"))
     }
 
     /// Checks out a commit without a branch, after saying what that means.
@@ -235,15 +269,16 @@ extension AppStore {
         }
     }
 
-    /// Update Project: brings the upstream's commits into the current branch.
-    func pull(in project: Project? = nil, mode: PullMode = .configured, autostash: Bool = false) {
+    /// Update Project: brings the upstream's commits into the current branch, or those of `source` (#143).
+    func pull(in project: Project? = nil, mode: PullMode = .configured, autostash: Bool = false, from source: Git.RemoteBranch? = nil) {
         guard let project = project ?? currentProject else { return }
         guard let branch = project.status.branch else {
             showToast(L("No branch is checked out (detached HEAD) · nothing to pull into", "当前不在任何分支上（游离 HEAD）· 无法拉取"))
             return
         }
-        guard let upstream = project.status.upstream else {
-            showToast(L("\(branch) follows no remote branch · push it first", "\(branch) 没有跟踪的远程分支 · 请先推送"))
+        guard let upstream = source?.name ?? project.status.upstream else {
+            showToast(L("\(branch) follows no remote branch · push it first", "\(branch) 没有跟踪的远程分支 · 请先推送"),
+                      action: ToastAction(title: L("Pull from a Branch…", "从某个分支拉取…")) { [weak self] in self?.pickRemoteBranch(for: .pull, in: project) })
             return
         }
         if let operation = project.status.operation {
@@ -254,12 +289,12 @@ extension AppStore {
         runActivity(L("Pulling…", "正在拉取…"), cancellable: true, in: project) { [weak self] in
             let before = await Git.resolveCommit("HEAD", in: project.url)
             do {
-                try await Git.pull(mode: mode, autostash: autostash, in: project.url)
+                try await Git.pull(mode: mode, autostash: autostash, from: source, in: project.url)
                 let after = await Git.resolveCommit("HEAD", in: project.url)
                 var count = 0
                 // What came in from the upstream, not the merge commit or replayed commits of one's own.
                 if let before, let after, before != after,
-                   let out = try? await Git.runString(["rev-list", "--count", "\(before)..@{upstream}"], in: project.url) {
+                   let out = try? await Git.runString(["rev-list", "--count", "\(before)..\(source == nil ? "@{upstream}" : "FETCH_HEAD")"], in: project.url) {
                     count = Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
                 }
                 let clashes = (try? await Git.runString(["diff", "--name-only", "--diff-filter=U"], in: project.url)) ?? ""
@@ -270,7 +305,7 @@ extension AppStore {
                     self.showConflictsNotice(L("Pulled · your local changes clash with what came in", "已拉取 · 本地改动与拉下来的内容冲突"),
                                              note: L("Your changes also stay in git's stash until you drop it.", "你的改动也仍保存在 git 的 stash 里，直到你删除它。"))
                 } else if before == after {
-                    self.showToast(L("Already up to date with \(upstream)", "已是最新，与 \(upstream) 一致"))
+                    self.showToast(L("Already up to date · nothing new on \(upstream)", "已是最新 · \(upstream) 没有新提交"))
                 } else {
                     self.showToast(count == 1 ? L("Pulled 1 commit from \(upstream)", "已从 \(upstream) 拉取 1 个提交")
                                               : L("Pulled \(count) commits from \(upstream)", "已从 \(upstream) 拉取 \(count) 个提交"))
@@ -282,11 +317,11 @@ extension AppStore {
                 self.afterBranchesChanged(project)
                 let message = (error as? Git.Failure)?.message ?? ""
                 if message.contains("divergent branches") {
-                    self.askHowToReconcile(branch, upstream, in: project, autostash: autostash)
+                    self.askHowToReconcile(branch, upstream, in: project, autostash: autostash, from: source)
                 } else if !autostash, message.contains("would be overwritten by merge") || message.contains("cannot pull with rebase")
                             || message.contains("commit or stash them") || message.contains("commit your changes or stash them") {
-                    self.offerAutostashPull(upstream, mode: mode, in: project, error: error)
-                } else if let directory = project.gitDirectory, Git.operation(in: directory) != nil {
+                    self.offerAutostashPull(upstream, mode: mode, in: project, error: error, from: source)
+                } else if let directory = project.gitDirectory, await Git.currentOperation(in: directory) != nil {
                     self.showConflictsNotice(L("The pull stopped at conflicts", "拉取在冲突处停下了"), note: nil)
                 } else {
                     self.showFailure(L("Pull failed", "拉取失败"), error, note: self.remoteNote(error))
@@ -342,26 +377,26 @@ extension AppStore {
         ask(request)
     }
 
-    private func askHowToReconcile(_ branch: String, _ upstream: String, in project: Project, autostash: Bool) {
+    private func askHowToReconcile(_ branch: String, _ upstream: String, in project: Project, autostash: Bool, from source: Git.RemoteBranch?) {
         var request = DialogRequest(style: .info, symbol: "arrow.triangle.merge",
                                     title: L("\(branch) and \(upstream) both have new commits", "\(branch) 与 \(upstream) 各有新提交"),
                                     message: L("Merge joins them with a merge commit. Rebase replays your commits on top of \(upstream).",
                                                "合并：用一个合并提交把两边连起来。变基：把你的提交重新接在 \(upstream) 之后。"),
                                     confirmTitle: L("Merge", "合并"))
         request.alternateTitle = L("Rebase", "变基")
-        request.onConfirm = { [weak self] in self?.pull(in: project, mode: .merge, autostash: autostash) }
-        request.onAlternate = { [weak self] in self?.pull(in: project, mode: .rebase, autostash: autostash) }
+        request.onConfirm = { [weak self] in self?.pull(in: project, mode: .merge, autostash: autostash, from: source) }
+        request.onAlternate = { [weak self] in self?.pull(in: project, mode: .rebase, autostash: autostash, from: source) }
         ask(request)
     }
 
-    private func offerAutostashPull(_ upstream: String, mode: PullMode, in project: Project, error: Error) {
+    private func offerAutostashPull(_ upstream: String, mode: PullMode, in project: Project, error: Error, from source: Git.RemoteBranch?) {
         var request = DialogRequest(style: .caution, symbol: "tray.and.arrow.down",
                                     title: L("Your local changes are in the way", "本地改动挡住了拉取"),
                                     message: L("Put them aside, pull from \(upstream), then put them back? Where they clash, the files show up as conflicts to resolve.",
                                                "先把它们放到一边，从 \(upstream) 拉取，再放回来？有冲突的文件会显示为冲突，待你解决。"),
                                     confirmTitle: L("Stash, Pull, Put Back", "暂存后拉取再恢复"))
         request.output = error.localizedDescription
-        request.onConfirm = { [weak self] in self?.pull(in: project, mode: mode, autostash: true) }
+        request.onConfirm = { [weak self] in self?.pull(in: project, mode: mode, autostash: true, from: source) }
         ask(request)
     }
 
@@ -374,24 +409,40 @@ extension AppStore {
         ask(request)
     }
 
+    /// The Push button over the Changes list and the Log: with the dialog, or at once, as the setting for Commit and Push
+    /// says (#163). Everywhere else a push asks, and can go to another branch.
+    func pushFromPanel(in project: Project) {
+        push(in: project, asking: settings.confirmCommitPush)
+    }
+
     /// ⇧⌘K: lists the commits a push would send, and pushes them on ↩.
-    /// - Parameter asking: false for Commit and Push with its dialog switched off (#62): the push goes at once. A branch
-    ///   with no upstream yet, or one that has to pull first, is always asked about.
+    /// - Parameter asking: false for Commit and Push, or the panel's button, with the dialog switched off (#62): the push
+    ///   goes at once. A branch with no upstream yet, or one that has to pull first, is always asked about.
     func push(in project: Project? = nil, asking: Bool = true) {
         guard let project = project ?? currentProject else { return }
         guard let branch = project.status.branch else {
             showToast(L("No branch is checked out (detached HEAD) · nothing to push", "当前不在任何分支上（游离 HEAD）· 无法推送"))
             return
         }
+        if !asking {
+            // Pressed twice: with no dialog in between, the first is on its way.
+            guard !project.pushBegins else { return }
+            project.pushBegins = true
+        }
         Task { @MainActor [weak self] in
+            defer { if !asking { project.pushBegins = false } }
             let remotes = await Git.remotes(in: project.url)
             let upstream = project.status.upstream
             // With no upstream yet: the only remote, or "origin" among several.
             let remote = upstream != nil ? nil : (remotes.count == 1 ? remotes.first : (remotes.contains("origin") ? "origin" : nil))
             guard let self else { return }
             guard upstream != nil || remote != nil else {
-                self.showToast(remotes.isEmpty ? L("This repository has no remote to push to", "这个仓库没有可推送的远程")
-                                               : L("Several remotes and no upstream · push once in a terminal to pick one", "有多个远程且没有上游 · 请先在终端里推送一次以选定远程"))
+                if remotes.isEmpty {
+                    self.showToast(L("This repository has no remote to push to", "这个仓库没有可推送的远程"))
+                } else {
+                    // Several, and none of them "origin": the user says which (#143).
+                    self.pickRemoteBranch(for: .push(local: branch), in: project)
+                }
                 return
             }
             let commits = await Git.outgoingCommits(upstream: upstream, remote: remote, in: project.url)
@@ -401,7 +452,8 @@ extension AppStore {
                 let incoming = await Git.incomingCommits(in: project.url)
                 if !incoming.isEmpty {
                     if commits.isEmpty {
-                        self.showToast(L("Nothing to push · \(upstream) has commits to pull", "没有要推送的提交 · \(upstream) 有可拉取的提交"))
+                        self.showToast(L("Nothing to push · \(upstream) has commits to pull", "没有要推送的提交 · \(upstream) 有可拉取的提交"),
+                                       action: self.pushElsewhere(branch, in: project))
                     } else {
                         let protected = await Git.upstreamTarget(of: branch, in: project.url).map { Git.protectedBranches.contains($0.branch) } ?? true
                         let expected = await Git.resolveCommit("@{upstream}", in: project.url)
@@ -412,7 +464,8 @@ extension AppStore {
                 }
             }
             guard !commits.isEmpty || upstream == nil else {
-                self.showToast(L("Nothing to push · \(branch) is level with \(target)", "没有要推送的提交 · \(branch) 与 \(target) 一致"))
+                self.showToast(L("Nothing to push · \(branch) is level with \(target)", "没有要推送的提交 · \(branch) 与 \(target) 一致"),
+                               action: self.pushElsewhere(branch, in: project))
                 return
             }
             if !asking && upstream != nil {
@@ -434,6 +487,7 @@ extension AppStore {
                     : L("\(target) does not exist yet: it is created, and \(branch) follows it from now on.",
                         "\(target) 还不存在：将创建它，此后 \(branch) 跟踪它。")
             }
+            request.target = self.pushTarget(target, from: branch, in: project)
             // The commits and the files they change (#96), and a way to look at the changes in the Log first.
             if !commits.isEmpty {
                 let base = upstream == nil ? nil : "@{upstream}"
@@ -468,6 +522,7 @@ extension AppStore {
                                     confirmTitle: L("Pull", "拉取"))
         request.items = incoming.prefix(5).map { DialogRequest.Item(title: $0.subject, detail: $0.shortHash, symbol: "smallcircle.filled.circle") }
         request.hiddenCount = max(0, incoming.count - 5)
+        request.target = pushTarget(upstream, from: branch, in: project)
         request.onConfirm = { [weak self] in self?.pull(in: project) }
         if let forceTo {
             request.alternateTitle = L("Force Push…", "强制推送…")
@@ -565,7 +620,7 @@ extension AppStore {
             } catch {
                 guard let self else { return }
                 self.afterBranchesChanged(project)
-                if let directory = project.gitDirectory, Git.operation(in: directory) != nil,
+                if let directory = project.gitDirectory, await Git.currentOperation(in: directory) != nil,
                    let clashes = try? await Git.runString(["diff", "--name-only", "--diff-filter=U"], in: project.url),
                    !clashes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.showConflictsNotice(L("Stopped at more conflicts", "又在冲突处停下了"), note: nil)
@@ -637,14 +692,32 @@ extension AppStore {
         }
     }
 
+    /// The sides of a conflict that have the file at `path`; nil when it did not clash.
+    private func conflictSides(of path: String, in project: Project) -> ConflictSides? {
+        project.status.changes.first { $0.path == path }?.conflict
+    }
+
+    /// The sides that have the file on screen, when it is in conflict and git could write no markers into it: a side has no
+    /// such file, or it is no text. Only taking a side whole, or marking it as resolved, gets it out of there.
+    func wholeConflict(_ request: DiffRequest, in project: Project) -> ConflictSides? {
+        guard request.kind == .conflicted, viewer.conflictCount == 0, let sides = conflictSides(of: request.path, in: project) else { return nil }
+        if !sides.ours || !sides.theirs { return sides }
+        guard !viewer.isLoading, let document = viewer.document else { return nil }
+        if case .text = document.content, !document.isSubmodule { return nil }
+        return sides
+    }
+
     /// Resolves a file by taking HEAD's version, or the incoming one, whole.
     func takeSide(_ side: ConflictSide, path: String, in project: Project) {
         let name = (path as NSString).lastPathComponent
+        let deletes = conflictSides(of: path, in: project).map { !$0.has(side) } ?? false
         var request = DialogRequest(style: .caution, symbol: "arrow.triangle.merge",
                                     title: side == .ours ? L("Keep HEAD’s version of \(name)?", "保留 HEAD 版本的 \(name)？")
                                                          : L("Take the incoming version of \(name)?", "采用传入版本的 \(name)？"),
-                                    message: L("The other side’s changes to this file are dropped, and so are edits made to it during the merge.",
-                                               "另一边对这个文件的改动会被丢弃，合并过程中对它的编辑也会丢弃。"),
+                                    message: (deletes ? L("This side has no such file, so it goes from the working tree. ",
+                                                          "这一边没有这个文件，所以它会从工作区删除。") : "")
+                                        + L("The other side’s changes to this file are dropped, and so are edits made to it during the merge.",
+                                            "另一边对这个文件的改动会被丢弃，合并过程中对它的编辑也会丢弃。"),
                                     confirmTitle: side == .ours ? L("Keep HEAD’s", "保留 HEAD 的") : L("Take Incoming", "采用传入的"))
         request.onConfirm = { [weak self] in
             Task { @MainActor [weak self] in

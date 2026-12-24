@@ -8,21 +8,21 @@ final class TreeScrollState {
     var topIndex = 0
 }
 
-/// The project's files as a tree, in the sidebar under the project list. Built to stay readable in a narrow column:
-/// single-child directory chains share a row, indentation tightens as the tree gets deeper,
+/// The project's files as a tree, in the sidebar under the project list, or as a tab of the list (#167). Built to stay
+/// readable in a narrow column: single-child directory chains share a row, indentation tightens as the tree gets deeper,
 /// folders are a chevron and a name with no second icon, and a path bar says where the top row lives.
 struct FileTreePanel: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
     @State private var scroll = TreeScrollState()
+    @State private var kept = Kept<Project.TreeRowsKey, [TreeRow]>()
 
     static let rowHeight: CGFloat = 22
 
     var body: some View {
-        let _ = project.treeVersion
-        let rows = project.treeRows()
+        let rows = kept.value(for: project.treeRowsKey) { project.treeRows() }
         let filtering = isFiltering
-        let indent = Self.indent(for: rows, width: store.settings.sidebarWidth)
+        let indent = Self.indent(for: rows, width: store.treeWidth)
         let guide = filtering ? nil : activeGuide(in: rows)
         let onScreen = store.viewer.request.flatMap { $0.root == project.url ? TreeRow.fileID($0.path) : nil }
         VStack(spacing: 0) {

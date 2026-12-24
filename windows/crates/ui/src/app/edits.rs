@@ -12,6 +12,7 @@ use crate::core::diff::Source;
 use crate::core::git::{ChangeKind, FileChange};
 use crate::core::lang::l;
 use crate::core::lf;
+use crate::core::submodule;
 use crate::core::util::file_name;
 use crate::core::working_tree::{self, Failure, HunkResult, Record};
 use crate::icons::Icon;
@@ -19,7 +20,15 @@ use crate::icons::Icon;
 pub const UNDO_LIMIT: usize = 20;
 
 pub fn can_rollback(change: &FileChange) -> bool {
-    change.kind != ChangeKind::Untracked && !change.is_submodule
+    working_tree::can_roll_back(change)
+}
+
+/// Files of one project, or of several: what a group's list (#32) acts on.
+pub type Parts = Vec<(ProjectId, Vec<FileChange>)>;
+
+/// A submodule that a rollback puts at another commit (#170). One that was just added only leaves the index.
+fn moves(change: &FileChange) -> bool {
+    change.is_submodule && change.kind != ChangeKind::Added
 }
 
 pub fn can_delete(change: &FileChange) -> bool {
@@ -94,13 +103,12 @@ impl App {
     // MARK: What a command applies to
 
     /// The changes the list shows, i.e. with its filter applied.
-    pub fn visible_changes(&self, id: ProjectId) -> Vec<FileChange> {
-        let Some(p) = self.project(id) else { return Vec::new() };
-        let needle = p.filter.text.trim().to_lowercase();
-        if needle.is_empty() {
-            return p.changes().to_vec();
-        }
-        p.changes().iter().filter(|c| c.path.to_lowercase().contains(&needle)).cloned().collect()
+    pub fn visible_changes(&self, id: ProjectId) -> impl Iterator<Item = &FileChange> {
+        let (changes, needle) = match self.project(id) {
+            Some(p) => (p.changes(), p.filter.text.trim().to_lowercase()),
+            None => (&[][..], String::new()),
+        };
+        changes.iter().filter(move |c| needle.is_empty() || c.path.to_lowercase().contains(&needle))
     }
 
     /// Every file selected in the Changes list; a selected folder or group stands for the files under it.
@@ -110,7 +118,14 @@ impl App {
         if let Some(primary) = &p.selected_change_id {
             ids.insert(primary.clone());
         }
-        change_tree::files_for(&ids, &self.visible_changes(id))
+        change_tree::files_for(&ids, self.visible_changes(id))
+    }
+
+    /// Whether Rollback has anything to act on in the selection: asked at every frame, for its button.
+    pub fn can_rollback_selection(&self, id: ProjectId) -> bool {
+        let Some(p) = self.project(id) else { return false };
+        let rows = change_tree::RowSet::new(p.selected_change_ids.iter().chain(&p.selected_change_id));
+        self.visible_changes(id).any(|c| can_rollback(c) && rows.holds(c))
     }
 
     /// Drags files of a project out of the window: those of `paths` (relative, with `/`) still on disk.
@@ -135,7 +150,7 @@ impl App {
         if p.selected_change_ids.len() > 1 && p.selected_change_ids.contains(row_id) {
             return self.selected_changes(id);
         }
-        change_tree::files_for(&[row_id.to_string()].into_iter().collect(), &self.visible_changes(id))
+        change_tree::files_for(&[row_id.to_string()].into_iter().collect(), self.visible_changes(id))
     }
 
     /// The files a keyboard command should act on, going by where the keyboard is.
@@ -148,6 +163,9 @@ impl App {
             let picked = p.picked_in_tree();
             return p.changes().iter().filter(|c| picked.contains(&TreeRow::file_id(&c.path))).cloned().collect();
         }
+        if self.focus.is_some_and(ids::is_graph) {
+            return Vec::new();
+        }
         // While comparing with another commit, the list holds that comparison, not what rollback and delete act on.
         if p.tab == ProjectTab::Changes && p.comparison.is_none() {
             self.selected_changes(id)
@@ -156,10 +174,11 @@ impl App {
         }
     }
 
-    /// Whether a keyboard command acts on the group's list: it is on screen and neither the diff nor the tree has the
-    /// keyboard.
+    /// Whether a keyboard command acts on the group's list: it is on screen and none of the diff, the tree and the graph
+    /// has the keyboard.
     fn group_list_has_focus(&self) -> bool {
-        self.group_in_view().is_some() && !self.viewer_has_focus() && self.focus != Some(ids::tree())
+        let elsewhere = |f| f == ids::tree() || f == ids::projects() || ids::is_graph(f);
+        self.group_in_view().is_some() && !self.viewer_has_focus() && !self.focus.is_some_and(elsewhere)
     }
 
     // MARK: Commands
@@ -227,24 +246,97 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        let run = {
-            let targets = targets.clone();
-            move |app: &mut App| app.rollback_now(vec![(id, targets)])
-        };
         if !confirm {
-            run(self);
+            self.rollback_now(vec![(id, targets)]);
             return;
         }
+        self.look_into_submodules(vec![(id, targets)], move |app, mut parts, notes| {
+            if let Some((_, targets)) = parts.pop() {
+                app.ask_to_roll_back(targets, id, &notes);
+            }
+        });
+    }
+
+    /// Looks into the submodules among the files about to be rolled back (#170), then goes on. One that cannot go back is
+    /// left out, and the notes say why; when nothing is left, a toast says it and that is all.
+    pub(super) fn look_into_submodules(&mut self, parts: Parts, then: impl FnOnce(&mut App, Parts, Vec<String>) + 'static) {
+        if !parts.iter().any(|(_, files)| files.iter().any(moves)) {
+            return then(self, parts, Vec::new());
+        }
+        let parts: Vec<(ProjectId, PathBuf, Vec<FileChange>)> =
+            parts.into_iter().filter_map(|(id, files)| Some((id, self.project(id)?.url.clone(), files))).collect();
+        self.jobs.spawn(
+            move || {
+                let (mut stuck, mut notes) = (Vec::new(), Vec::new());
+                let mut left: Parts = Vec::new();
+                for (id, root, files) in parts {
+                    let kept: Vec<FileChange> = files
+                        .into_iter()
+                        .filter(|change| {
+                            if !moves(change) {
+                                return true;
+                            }
+                            let name = change.name();
+                            let outlook = submodule::outlook(change, &root);
+                            if let Some(obstacle) = outlook.obstacle {
+                                stuck.push(obstacle.message(name));
+                                return false;
+                            }
+                            if let Some(commit) = outlook.unnamed_commit {
+                                let commit = &commit[..commit.len().min(7)];
+                                notes.push(lf!(
+                                    "“{name}” is at {commit}, which no branch or tag has: keep the hash if you may need it.",
+                                    "“{name}”现在的提交 {commit} 不在任何分支或标签上，以后可能要用的话请记下它。"
+                                ));
+                            }
+                            if outlook.needs_fetch {
+                                notes.push(lf!(
+                                    "The commit “{name}” goes back to is not here yet: git fetches it first.",
+                                    "“{name}”要回到的提交还不在本地，git 会先去获取。"
+                                ));
+                            }
+                            true
+                        })
+                        .collect();
+                    if !kept.is_empty() {
+                        left.push((id, kept));
+                    }
+                }
+                (left, notes, stuck)
+            },
+            move |app: &mut App, (left, mut notes, stuck)| {
+                if left.is_empty() {
+                    app.show_toast(stuck.into_iter().next().unwrap_or_default());
+                } else {
+                    notes.extend(stuck);
+                    then(app, left, notes);
+                }
+            },
+        );
+    }
+
+    /// `notes`: what else there is to say of the submodules among them, each as a sentence.
+    fn ask_to_roll_back(&mut self, targets: Vec<FileChange>, id: ProjectId, notes: &[String]) {
+        let submodules = targets.iter().filter(|c| moves(c)).count();
         let mut message = if targets.len() == 1 {
             l("Its local changes will be discarded. Ctrl+Z brings them back.", "本地修改会被丢弃，可以用 Ctrl+Z 撤销。")
         } else {
             l("Their local changes will be discarded. Ctrl+Z brings them back.", "这些文件的本地修改会被丢弃，可以用 Ctrl+Z 撤销。")
         };
-        if targets.iter().any(|c| c.kind == ChangeKind::Added) {
-            message.push(' ');
-            message.push_str(&l("Newly added files stay on disk, unversioned.", "新增的文件会保留在磁盘上，变为未跟踪。"));
-        }
-        if self.project(id).is_some_and(|p| p.staging()) {
+        if submodules == targets.len() {
+            // The commit the repository has for it: HEAD's, or in the staging-area mode what is staged.
+            message = if submodules == 1 {
+                l(
+                    "The submodule goes back to the commit recorded in this repository. Ctrl+Z brings it back.",
+                    "这个子模块会回到当前仓库记录的那次提交，可以用 Ctrl+Z 撤销。",
+                )
+            } else {
+                l(
+                    "The submodules go back to the commits recorded in this repository. Ctrl+Z brings them back.",
+                    "这些子模块会回到当前仓库记录的提交，可以用 Ctrl+Z 撤销。",
+                )
+            };
+        } else if self.project(id).is_some_and(|p| p.staging()) {
             // #35: an unstaged change goes back to what is staged; a staged one, and all of its file, to HEAD.
             let staged = targets.iter().any(|c| c.is_staged());
             let unstaged = targets.iter().any(|c| !c.is_staged());
@@ -260,6 +352,18 @@ impl App {
                 _ => l("Unstaged changes are discarded; what is staged stays. Ctrl+Z brings them back.", "未暂存的修改会被丢弃，暂存区里的保留。可以用 Ctrl+Z 撤销。"),
             };
         }
+        if targets.iter().any(|c| c.kind == ChangeKind::Added) {
+            message.push(' ');
+            message.push_str(&l("Newly added files stay on disk, unversioned.", "新增的文件会保留在磁盘上，变为未跟踪。"));
+        }
+        if submodules > 0 && submodules < targets.len() {
+            message.push(' ');
+            message.push_str(&l("Submodules go back to the commits recorded in this repository.", "子模块会回到当前仓库记录的提交。"));
+        }
+        for note in notes {
+            message.push_str("\n\n");
+            message.push_str(note);
+        }
         let title = if targets.len() == 1 {
             let name = targets[0].name();
             lf!("Roll back “{name}”?", "回滚“{name}”？")
@@ -271,7 +375,7 @@ impl App {
             DialogRequest::new(DialogStyle::Destructive, Icon::ArrowUndo, title, l("Roll Back", "回滚"))
                 .message(message)
                 .with_files(&targets, 8)
-                .confirm(run),
+                .confirm(move |app| app.rollback_now(vec![(id, targets)])),
         );
     }
 
@@ -345,7 +449,7 @@ impl App {
                 match result {
                     Ok(HunkResult::Reverted(record)) => {
                         let summary = lf!("Rolled back a change in {name}", "已回滚 {name} 里的一处变更");
-                        app.push_undo(UndoItem { parts: vec![UndoPart { record, project: id }], summary });
+                        app.push_undo(UndoItem { parts: vec![UndoPart { record: *record, project: id }], summary });
                         app.viewer.reload();
                         if let Some(p) = app.project_mut(id) {
                             p.refresh();
@@ -525,7 +629,7 @@ impl App {
                 })
             };
             let Some(p) = app.project_mut(id) else { return };
-            p.tree_expanded = p.tree_expanded.iter().map(|e| moved(e).unwrap_or_else(|| e.clone())).collect();
+            p.tree_expanded = p.tree_expanded.iter().map(|e| moved(e).unwrap_or_else(|| e.clone())).collect::<HashSet<_>>().into();
             for m in &moves {
                 p.tree_expanded.extend(super::file_tree::ancestors(&m.destination));
             }
@@ -991,5 +1095,77 @@ impl App {
         kept.sort();
         files.sort();
         kept.into_iter().map(|f| (f, true)).chain(files.into_iter().map(|f| (f, false))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::project::Project;
+    use crate::app::settings::Settings;
+    use crate::core::submodule::Obstacle;
+
+    /// Rolling a submodule back (#170) is asked first, with what there is to say; stuck ones are left out, and alone they
+    /// are only told about. The same as in the Mac app's `SubmoduleTests`.
+    #[test]
+    fn the_question_says_what_happens_to_a_submodule() {
+        if !crate::core::git::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let git = |at: &str, args: &[&str]| {
+            let identity = ["-c", "user.name=Test Author", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"];
+            std::fs::create_dir_all(base.join(at)).unwrap();
+            let output = crate::core::git::cmd(&base.join(at), identity.iter().chain(args).copied()).run().unwrap();
+            String::from_utf8_lossy(&output).trim().to_string()
+        };
+        git("core", &["init", "-q", "-b", "main"]);
+        std::fs::write(base.join("core/core.txt"), "core\n").unwrap();
+        git("core", &["add", "-A"]);
+        git("core", &["commit", "-q", "-m", "Step"]);
+        git("app", &["init", "-q", "-b", "main"]);
+        git("app", &["submodule", "add", "-q", "../core", "core"]);
+        git("app", &["commit", "-q", "-m", "With the library"]);
+        git("app/core", &["checkout", "-q", "--detach"]);
+        git("app/core", &["commit", "-q", "--allow-empty", "-m", "On its own"]);
+        let own = git("app/core", &["rev-parse", "--short=7", "HEAD"]);
+        std::fs::write(base.join("app/note.txt"), "note\n").unwrap();
+        git("app", &["add", "-N", "note.txt"]);
+
+        let mut app = App::new(Settings::load(&dir.path().join("settings.ini")));
+        app.projects = vec![Project::new(1, base.join("app"))];
+        app.next_project_id = 2;
+        let listed = crate::core::git::status(&base.join("app"), None).unwrap().changes;
+        assert_eq!(listed.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["core", "note.txt"]);
+        let mut asked = |files: &[FileChange]| {
+            (app.dialog, app.toast) = (None, None);
+            app.rollback(files.to_vec(), 1, true);
+            for _ in 0..500 {
+                app.tick();
+                if app.dialog.is_some() || app.toast.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            match (&app.dialog, &app.toast) {
+                (Some(dialog), _) => (dialog.message.clone(), dialog.items.len()),
+                (None, toast) => (toast.as_ref().map(|t| t.text.clone()).unwrap_or_default(), 0),
+            }
+        };
+        let alone = l(
+            "The submodule goes back to the commit recorded in this repository. Ctrl+Z brings it back.",
+            "这个子模块会回到当前仓库记录的那次提交，可以用 Ctrl+Z 撤销。",
+        );
+        let (message, _) = asked(&listed[..1]);
+        assert!(message.starts_with(&alone) && message.contains(&own), "its hash too, as no branch has the commit: {message}");
+        let (message, items) = asked(&listed);
+        assert!(!message.starts_with(&alone) && message.contains(&own) && items == 2, "{message}");
+
+        std::fs::write(base.join("app/core/core.txt"), "mine\n").unwrap();
+        let stuck = Obstacle::ChangesInside.message("core");
+        let (message, items) = asked(&listed);
+        assert!(message.ends_with(&stuck) && items == 1, "{message}");
+        assert_eq!(asked(&listed[..1]), (stuck, 0));
     }
 }

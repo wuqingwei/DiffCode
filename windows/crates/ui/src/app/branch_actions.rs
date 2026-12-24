@@ -7,24 +7,26 @@ use std::path::PathBuf;
 
 use super::dialog::{DialogItem, DialogRequest, DialogStyle};
 use super::project::{ProjectId, ProjectTab};
-use super::{App, Popup};
+use super::push_targets::RemoteBranchUse;
+use super::{App, MenuItem, Popup};
+use crate::core::diff::{Content, DiffRequest};
 use crate::core::git::{self, CancelToken, ChangeKind, Commit, FileChange};
 use crate::core::history::{self, GitRef, RefKind};
 use crate::core::history_edits::{self, PROTECTED_BRANCHES};
 use crate::core::lang::l;
 use crate::core::lf;
-use crate::core::remote::{self, ConflictSide, PullMode};
+use crate::core::remote::{self, ConflictSide, ConflictSides, PullMode, RemoteBranch};
 use crate::core::util::file_name;
 use crate::icons::Icon;
 
 /// A checkout to try: run on a worker thread, again after Smart Checkout has put the local changes aside.
 type Attempt = std::sync::Arc<dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync>;
 
-fn is_cancelled(e: &git::Error) -> bool {
+pub(super) fn is_cancelled(e: &git::Error) -> bool {
     matches!(e, git::Error::Cancelled)
 }
 
-fn commit_items(commits: &[Commit], limit: usize, icon: Icon) -> (Vec<DialogItem>, usize) {
+pub(super) fn commit_items(commits: &[Commit], limit: usize, icon: Icon) -> (Vec<DialogItem>, usize) {
     let items = commits
         .iter()
         .take(limit)
@@ -36,6 +38,21 @@ fn commit_items(commits: &[Commit], limit: usize, icon: Icon) -> (Vec<DialogItem
 /// "4\t2" from `rev-list --left-right --count` → the right number.
 fn behind_count(out: &str) -> usize {
     out.split_whitespace().last().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// The work tree other than `here` that has `branch` ("refs/heads/x") checked out, as `git worktree list` says; one
+/// whose folder is gone is left to git to explain.
+pub fn worktree_holding<'a>(worktrees: &'a [git::Worktree], branch: &str, here: &std::path::Path) -> Option<&'a git::Worktree> {
+    worktrees.iter().find(|w| w.branch.as_deref() == Some(branch) && !w.is_prunable && !same_folder(&w.path, here))
+}
+
+/// Git prints a work tree's real path; the project may have been added by a link to it.
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if super::same_path(a, b) {
+        return true;
+    }
+    let local = !crate::core::ssh::is_remote(a) && !crate::core::ssh::is_remote(b);
+    local && matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 impl App {
@@ -93,7 +110,7 @@ impl App {
         if p.tab == ProjectTab::Log {
             p.load_log(true, 0, None);
         }
-        if self.popup == Some(Popup::GitGraph) && self.git_graph.project == Some(id) {
+        if (self.popup == Some(Popup::GitGraph) || self.graph_is_open()) && self.git_graph.project == Some(id) {
             self.reload_git_graph();
         }
     }
@@ -132,21 +149,35 @@ impl App {
                     self.show_toast(lf!("{name} is already checked out", "已经在 {name} 上"));
                     return;
                 }
-                let name = r.short_name.clone();
-                let branch = name.clone();
-                self.switch_to(name, id, std::sync::Arc::new(move |dir| remote::switch_branch(&branch, dir).map_err(|e| e.message())));
+                let here = url.clone();
+                self.jobs.spawn(
+                    move || git::worktrees(&url),
+                    move |app: &mut App, worktrees: Vec<git::Worktree>| {
+                        let name = r.short_name.clone();
+                        // Git checks a branch out in one work tree at a time (#131): there, it is the other one.
+                        if let Some(there) = worktree_holding(&worktrees, &r.name, &here) {
+                            app.go_to_worktree(there.path.clone(), name);
+                            return;
+                        }
+                        let branch = name.clone();
+                        app.switch_to(name, id, std::sync::Arc::new(move |dir| remote::switch_branch(&branch, dir).map_err(|e| e.message())));
+                    },
+                );
             }
             RefKind::Remote => {
                 // "origin/feature/x" becomes "feature/x".
                 let local = r.short_name.split_once('/').map(|(_, rest)| rest.to_string()).unwrap_or(r.short_name.clone());
+                let here = url.clone();
                 self.jobs.spawn(
-                    move || history::refs(&url).unwrap_or_default(),
-                    move |app: &mut App, refs: Vec<GitRef>| {
+                    move || (history::refs(&url).unwrap_or_default(), git::worktrees(&url)),
+                    move |app: &mut App, (refs, worktrees): (Vec<GitRef>, Vec<git::Worktree>)| {
                         let remote_name = r.short_name.clone();
                         if let Some(existing) = refs.iter().find(|e| e.kind == RefKind::Local && e.short_name == local) {
                             if existing.upstream.as_deref() == Some(remote_name.as_str()) {
                                 if existing.is_head {
                                     app.show_toast(lf!("{local} is already checked out", "已经在 {local} 上"));
+                                } else if let Some(there) = worktree_holding(&worktrees, &existing.name, &here) {
+                                    app.go_to_worktree(there.path.clone(), local);
                                 } else {
                                     let branch = local.clone();
                                     app.switch_to(local, id, std::sync::Arc::new(move |dir| remote::switch_branch(&branch, dir).map_err(|e| e.message())));
@@ -167,6 +198,27 @@ impl App {
                 );
             }
             RefKind::Tag => self.checkout_revision(r.target.clone(), r.short_name.clone(), id),
+        }
+    }
+
+    /// A branch to check out is checked out in another work tree of the repository, which git refuses (#131): that
+    /// work tree's project is shown instead, added to the list if it was not there.
+    pub fn go_to_worktree(&mut self, path: PathBuf, branch: String) {
+        self.close_git_graph();
+        if let Some((found, name)) = self.projects.iter().find(|p| same_folder(&p.url, &path)).map(|p| (p.id, p.name.clone())) {
+            self.select(found);
+            self.show_toast(lf!("{branch} is checked out in the work tree {name}: here it is", "{branch} 已在 worktree「{name}」里检出，已切换过去"));
+        } else {
+            let name = file_name(&path.to_string_lossy()).to_string();
+            if crate::core::ssh::is_remote(&path) {
+                // `add_projects` looks for folders on this computer. It goes under its repository once it is read.
+                let id = self.install(path);
+                self.select(id);
+                self.look_inside(vec![id]);
+            } else {
+                self.add_projects(vec![path]);
+            }
+            self.show_toast(lf!("{branch} is checked out in the work tree {name}: added and opened", "{branch} 已在 worktree「{name}」里检出，已添加并切换过去"));
         }
     }
 
@@ -372,13 +424,22 @@ impl App {
 
     /// Update Project: brings the upstream's commits into the current branch.
     pub fn pull_project(&mut self, id: ProjectId, mode: PullMode, autostash: bool) {
+        self.pull_project_from(id, mode, autostash, None);
+    }
+
+    /// `source`: the branch on a remote to pull (#143); None for the one the current branch follows.
+    pub fn pull_project_from(&mut self, id: ProjectId, mode: PullMode, autostash: bool, source: Option<RemoteBranch>) {
         let Some(p) = self.project(id) else { return };
         let Some(branch) = p.status.branch.clone() else {
             self.show_toast(l("No branch is checked out (detached HEAD) · nothing to pull into", "当前不在任何分支上（游离 HEAD）· 无法拉取"));
             return;
         };
-        let Some(upstream) = p.status.upstream.clone() else {
-            self.show_toast(lf!("{branch} follows no remote branch · push it first", "{branch} 没有跟踪的远程分支 · 请先推送"));
+        let Some(upstream) = source.as_ref().map(|s| s.name()).or_else(|| p.status.upstream.clone()) else {
+            self.show_toast_action(
+                lf!("{branch} follows no remote branch · push it first", "{branch} 没有跟踪的远程分支 · 请先推送"),
+                l("Pull from a Branch…", "从某个分支拉取…"),
+                move |app| app.pick_remote_branch(RemoteBranchUse::Pull, id),
+            );
             return;
         };
         if let Some(operation) = p.status.operation {
@@ -396,19 +457,20 @@ impl App {
             count: usize,
             clashes: bool,
         }
+        let from = source.clone();
         self.run_activity(
             l("Pulling…", "正在拉取…"),
             true,
             id,
             move |dir, token| {
                 let before = history::resolve_commit("HEAD", dir);
-                remote::pull(mode, autostash, dir, Some(token))?;
+                remote::pull(mode, autostash, from.as_ref(), dir, Some(token))?;
                 let after = history::resolve_commit("HEAD", dir);
                 let mut count = 0;
                 // What came in from the upstream, not the merge commit or replayed commits of one's own.
                 if let (Some(b), Some(a)) = (&before, &after) {
                     if b != a {
-                        if let Ok(out) = git::run_string(dir, ["rev-list".to_string(), "--count".into(), format!("{b}..@{{upstream}}")]) {
+                        if let Ok(out) = git::run_string(dir, ["rev-list".to_string(), "--count".into(), format!("{b}..{}", if from.is_some() { "FETCH_HEAD" } else { "@{upstream}" })]) {
                             count = out.trim().parse().unwrap_or(0);
                         }
                     }
@@ -427,7 +489,7 @@ impl App {
                                 Some(l("Your changes also stay in git's stash until you drop it.", "你的改动也仍保存在 git 的 stash 里，直到你删除它。")),
                             );
                         } else if pulled.before == pulled.after {
-                            app.show_toast(lf!("Already up to date with {upstream}", "已是最新，与 {upstream} 一致"));
+                            app.show_toast(lf!("Already up to date · nothing new on {upstream}", "已是最新 · {upstream} 没有新提交"));
                         } else {
                             let count = pulled.count;
                             app.show_toast(if count == 1 {
@@ -441,14 +503,14 @@ impl App {
                     Err(e) => {
                         let message = e.message();
                         if message.contains("divergent branches") {
-                            app.ask_how_to_reconcile(branch, upstream, id, autostash);
+                            app.ask_how_to_reconcile(branch, upstream, id, autostash, source);
                         } else if !autostash
                             && (message.contains("would be overwritten by merge")
                                 || message.contains("cannot pull with rebase")
                                 || message.contains("commit or stash them")
                                 || message.contains("commit your changes or stash them"))
                         {
-                            app.offer_autostash_pull(upstream, mode, id, message);
+                            app.offer_autostash_pull(upstream, mode, id, message, source);
                         } else if git_directory.as_deref().and_then(remote::operation).is_some() {
                             app.show_conflicts_notice(l("The pull stopped at conflicts", "拉取在冲突处停下了"), None);
                         } else {
@@ -511,7 +573,8 @@ impl App {
         self.ask(request);
     }
 
-    fn ask_how_to_reconcile(&mut self, branch: String, upstream: String, id: ProjectId, autostash: bool) {
+    fn ask_how_to_reconcile(&mut self, branch: String, upstream: String, id: ProjectId, autostash: bool, source: Option<RemoteBranch>) {
+        let other = source.clone();
         let mut request = DialogRequest::new(
             DialogStyle::Info,
             Icon::Merge,
@@ -522,13 +585,13 @@ impl App {
             "Merge joins them with a merge commit. Rebase replays your commits on top of {upstream}.",
             "合并：用一个合并提交把两边连起来。变基：把你的提交重新接在 {upstream} 之后。"
         ))
-        .confirm(move |app| app.pull_project(id, PullMode::Merge, autostash));
+        .confirm(move |app| app.pull_project_from(id, PullMode::Merge, autostash, source));
         request.alternate_title = Some(l("Rebase", "变基"));
-        request.on_alternate = Some(Box::new(move |app| app.pull_project(id, PullMode::Rebase, autostash)));
+        request.on_alternate = Some(Box::new(move |app| app.pull_project_from(id, PullMode::Rebase, autostash, other)));
         self.ask(request);
     }
 
-    fn offer_autostash_pull(&mut self, upstream: String, mode: PullMode, id: ProjectId, output: String) {
+    fn offer_autostash_pull(&mut self, upstream: String, mode: PullMode, id: ProjectId, output: String, source: Option<RemoteBranch>) {
         let mut request = DialogRequest::new(
             DialogStyle::Caution,
             Icon::Archive,
@@ -539,7 +602,7 @@ impl App {
             "Put them aside, pull from {upstream}, then put them back? Where they clash, the files show up as conflicts to resolve.",
             "先把它们放到一边，从 {upstream} 拉取，再放回来？有冲突的文件会显示为冲突，待你解决。"
         ))
-        .confirm(move |app| app.pull_project(id, mode, true));
+        .confirm(move |app| app.pull_project_from(id, mode, true, source));
         request.output = Some(output);
         self.ask(request);
     }
@@ -567,14 +630,24 @@ impl App {
         self.push_project_asking(id, true);
     }
 
-    /// A push, asking first with the list of commits unless `ask` is false (Commit and Push with its dialog switched
-    /// off, #62). A branch with no upstream yet, or one that has to pull first, is always asked about.
+    /// The Push button over the Changes list and the Log: with the dialog, or at once, as the setting for Commit and Push
+    /// says (#163). Everywhere else a push asks, and can go to another branch.
+    pub fn push_from_panel(&mut self, id: ProjectId) {
+        self.push_project_asking(id, self.settings.confirm_commit_push);
+    }
+
+    /// A push, asking first with the list of commits unless `ask` is false (Commit and Push, or the panel's button, with
+    /// the dialog switched off, #62). A branch with no upstream yet, or one that has to pull first, is always asked about.
     pub fn push_project_asking(&mut self, id: ProjectId, ask: bool) {
-        let Some(p) = self.project(id) else { return };
+        let Some(p) = self.project_mut(id) else { return };
         let Some(branch) = p.status.branch.clone() else {
             self.show_toast(l("No branch is checked out (detached HEAD) · nothing to push", "当前不在任何分支上（游离 HEAD）· 无法推送"));
             return;
         };
+        // Pressed twice: with no dialog in between, the first is on its way.
+        if !ask && std::mem::replace(&mut p.push_begins, true) {
+            return;
+        }
         let upstream = p.status.upstream.clone();
         let url = p.url.clone();
         struct Plan {
@@ -622,12 +695,16 @@ impl App {
                 plan
             },
             move |app: &mut App, plan: Plan| {
+                if let Some(p) = app.project_mut(id).filter(|_| !ask) {
+                    p.push_begins = false;
+                }
                 if upstream.is_none() && plan.remote.is_none() {
-                    app.show_toast(if plan.remotes.is_empty() {
-                        l("This repository has no remote to push to", "这个仓库没有可推送的远程")
+                    if plan.remotes.is_empty() {
+                        app.show_toast(l("This repository has no remote to push to", "这个仓库没有可推送的远程"));
                     } else {
-                        l("Several remotes and no upstream · push once in a terminal to pick one", "有多个远程且没有上游 · 请先在终端里推送一次以选定远程")
-                    });
+                        // Several, and none of them "origin": the user says which (#143).
+                        app.pick_remote_branch(RemoteBranchUse::Push { local: branch }, id);
+                    }
                     return;
                 }
                 let remote = plan.remote.clone();
@@ -635,7 +712,8 @@ impl App {
                 if let Some(upstream) = &upstream {
                     if !plan.incoming.is_empty() {
                         if plan.commits.is_empty() {
-                            app.show_toast(lf!("Nothing to push · {upstream} has commits to pull", "没有要推送的提交 · {upstream} 有可拉取的提交"));
+                            let text = lf!("Nothing to push · {upstream} has commits to pull", "没有要推送的提交 · {upstream} 有可拉取的提交");
+                            app.show_nothing_to_push(text, branch, id);
                         } else {
                             let force_to = if plan.protected || PROTECTED_BRANCHES.contains(&branch.as_str()) { None } else { plan.expected };
                             app.offer_reconcile(branch, upstream.clone(), plan.incoming, force_to, id);
@@ -644,7 +722,8 @@ impl App {
                     }
                 }
                 if plan.commits.is_empty() && upstream.is_some() {
-                    app.show_toast(lf!("Nothing to push · {branch} is level with {target}", "没有要推送的提交 · {branch} 与 {target} 一致"));
+                    let text = lf!("Nothing to push · {branch} is level with {target}", "没有要推送的提交 · {branch} 与 {target} 一致");
+                    app.show_nothing_to_push(text, branch, id);
                     return;
                 }
                 let n = plan.commits.len();
@@ -675,6 +754,7 @@ impl App {
                 let base = upstream.as_ref().map(|_| "@{upstream}");
                 let pushed = super::push_review::PushedCommits::new(&plan.commits, "HEAD", base, &branch, &target);
                 app.offer_push_review(&mut request, &plan.commits, &plan.files, pushed, id);
+                request.target = Some(App::push_target(&target, &branch, id));
                 request.on_confirm = Some(Box::new(move |app: &mut App| app.perform_push(branch, remote, target, n, id)));
                 app.ask(request);
             },
@@ -705,6 +785,7 @@ impl App {
         .message(message)
         .confirm(move |app| app.pull_project(id, PullMode::Configured, false));
         (request.items, request.hidden_count) = commit_items(&incoming, 5, Icon::Circle);
+        request.target = Some(App::push_target(&upstream, &branch, id));
         if let Some(expected) = force_to {
             request.alternate_title = Some(l("Force Push…", "强制推送…"));
             request.on_alternate = Some(Box::new(move |app: &mut App| app.confirm_force_push(branch, upstream, incoming, expected, id)));
@@ -943,21 +1024,41 @@ impl App {
         }
     }
 
+    /// The sides of a conflict that have the file at `path`; None when it did not clash.
+    fn conflict_sides(&self, path: &str, id: ProjectId) -> Option<ConflictSides> {
+        self.project(id)?.status.changes.iter().find(|c| c.path == path)?.conflict
+    }
+
+    /// The sides that have the file on screen, when it is in conflict and git could write no markers into it: a side has no
+    /// such file, or it is no text. Only taking a side whole, or marking it as resolved, gets it out of there.
+    pub fn whole_conflict(&self, request: &DiffRequest, id: ProjectId) -> Option<ConflictSides> {
+        if request.kind != Some(ChangeKind::Conflicted) || self.viewer.conflict_count > 0 {
+            return None;
+        }
+        let has_no_text = || !self.viewer.is_loading && self.viewer.document().is_some_and(|d| d.is_submodule || !matches!(d.content, Content::Text));
+        self.conflict_sides(&request.path, id).filter(|sides| !sides.ours || !sides.theirs || has_no_text())
+    }
+
     /// Resolves a file by taking HEAD's version, or the incoming one, whole.
     pub fn take_side(&mut self, side: ConflictSide, path: String, id: ProjectId) {
         let Some(url) = self.project(id).map(|p| p.url.clone()) else { return };
+        let deletes = self.conflict_sides(&path, id).is_some_and(|sides| !sides.has(side));
         let name = file_name(&path).to_string();
         let ours = side == ConflictSide::Ours;
+        let mut message = l(
+            "The other side’s changes to this file are dropped, and so are edits made to it during the merge.",
+            "另一边对这个文件的改动会被丢弃，合并过程中对它的编辑也会丢弃。",
+        );
+        if deletes {
+            message = l("This side has no such file, so it goes from the working tree. ", "这一边没有这个文件，所以它会从工作区删除。") + &message;
+        }
         let request = DialogRequest::new(
             DialogStyle::Caution,
             Icon::Merge,
             if ours { lf!("Keep HEAD’s version of {name}?", "保留 HEAD 版本的 {name}？") } else { lf!("Take the incoming version of {name}?", "采用传入版本的 {name}？") },
             if ours { l("Keep HEAD’s", "保留 HEAD 的") } else { l("Take Incoming", "采用传入的") },
         )
-        .message(l(
-            "The other side’s changes to this file are dropped, and so are edits made to it during the merge.",
-            "另一边对这个文件的改动会被丢弃，合并过程中对它的编辑也会丢弃。",
-        ))
+        .message(message)
         .confirm(move |app| {
             app.jobs.spawn(
                 move || remote::take_side(side, &path, &url),
@@ -974,5 +1075,216 @@ impl App {
             );
         });
         self.ask(request);
+    }
+}
+
+/// The menu items that take one side of a conflict whole. Where a side has no such file, its item says what comes of it.
+pub fn side_items(file: &FileChange, id: ProjectId) -> Vec<MenuItem> {
+    let sides = [
+        (ConflictSide::Ours, l("Keep HEAD’s Version", "保留 HEAD 的版本")),
+        (ConflictSide::Theirs, l("Take Incoming Version", "采用传入的版本")),
+    ];
+    let item = |(side, title): (ConflictSide, String)| {
+        let deletes = file.conflict.is_some_and(|sides| !sides.has(side));
+        let title = if deletes { title + &l(" (Deletes the File)", "（会删除文件）") } else { title };
+        let path = file.path.clone();
+        MenuItem::new(title, move |app| app.take_side(side, path, id))
+    };
+    sides.into_iter().map(item).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::change_tree::ChangeRow;
+    use crate::app::project::Project;
+    use crate::app::settings::Settings;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    fn git(dir: &Path, args: &[&str]) {
+        assert!(Command::new("git").args(args).current_dir(dir).status().unwrap().success(), "git {args:?}");
+    }
+
+    fn settle(app: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..300 {
+            app.tick();
+            app.drain_events();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out");
+    }
+
+    fn worktree(path: &str, branch: Option<&str>) -> git::Worktree {
+        git::Worktree { path: PathBuf::from(path), branch: branch.map(str::to_string), ..git::Worktree::default() }
+    }
+
+    #[test]
+    fn the_work_tree_holding_a_branch_is_another_one_with_its_folder_there() {
+        let list = vec![
+            worktree("/w/shop", Some("refs/heads/master")),
+            worktree("/w/shop-fix", Some("refs/heads/fix")),
+            git::Worktree { is_prunable: true, ..worktree("/w/gone", Some("refs/heads/old")) },
+            worktree("/w/detached", None),
+        ];
+        assert_eq!(worktree_holding(&list, "refs/heads/master", Path::new("/w/shop-fix")).map(|w| w.path.clone()), Some(PathBuf::from("/w/shop")));
+        // Checked out here: nothing to switch to.
+        assert!(worktree_holding(&list, "refs/heads/master", Path::new("/w/shop/")).is_none());
+        // A folder git still notes but which is gone: git's own refusal says so.
+        assert!(worktree_holding(&list, "refs/heads/old", Path::new("/w/shop")).is_none());
+        assert!(worktree_holding(&list, "refs/heads/nowhere", Path::new("/w/shop")).is_none());
+    }
+
+    /// A clone of a bare origin on master, pushed, and a linked work tree on fix-errors beside it.
+    fn repositories(dir: &Path) -> (PathBuf, PathBuf) {
+        git(dir, &["init", "-q", "--bare", "origin.git"]);
+        git(dir, &["clone", "-q", "origin.git", "shop"]);
+        let shop = dir.join("shop");
+        for args in [&["config", "user.name", "Test Author"][..], &["config", "user.email", "test@example.com"], &["config", "commit.gpgsign", "false"],
+                     &["checkout", "-q", "-b", "master"]] {
+            git(&shop, args);
+        }
+        std::fs::write(shop.join("a.txt"), "a\n").unwrap();
+        git(&shop, &["add", "-A"]);
+        git(&shop, &["commit", "-q", "-m", "Start the shop"]);
+        git(&shop, &["push", "-q", "-u", "origin", "master"]);
+        git(&shop, &["worktree", "add", "-q", "-b", "fix-errors", "../shop-fix"]);
+        (shop, dir.join("shop-fix"))
+    }
+
+    fn branch_ref(root: &Path, name: &str) -> GitRef {
+        history::refs(root).unwrap().into_iter().find(|r| r.short_name == name).unwrap()
+    }
+
+    #[test]
+    fn a_branch_checked_out_in_another_work_tree_brings_that_one_up_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (shop, fix) = repositories(&dir);
+        let mut app = App::new(Settings::load(&dir.join("settings.ini")));
+        let mut p = Project::new(1, fix.clone());
+        p.refresh();
+        app.projects = vec![p];
+        app.next_project_id = 2;
+        app.selected = Some(1);
+        settle(&mut app, |app| app.projects[0].has_loaded && !app.projects[0].is_refreshing);
+        // From the linked work tree, master (checked out in the main one, which is not listed): it is added and shown.
+        app.checkout(branch_ref(&fix, "master"), 1);
+        settle(&mut app, |app| app.selected.and_then(|id| app.project(id)).is_some_and(|p| same_folder(&p.url, &shop)));
+        assert_eq!(crate::core::history_edits::current_branch(&fix).as_deref(), Some("fix-errors"), "nothing was checked out");
+        let main = app.selected.unwrap();
+        // Back in the linked one, origin/master, whose local branch is master: the main work tree, already listed.
+        app.select(1);
+        app.checkout(branch_ref(&fix, "origin/master"), 1);
+        settle(&mut app, |app| app.selected == Some(main));
+        assert_eq!(app.projects.iter().filter(|p| same_folder(&p.url, &shop)).count(), 1, "not added twice");
+        assert_eq!(crate::core::history_edits::current_branch(&fix).as_deref(), Some("fix-errors"));
+        assert_eq!(crate::core::history_edits::current_branch(&shop).as_deref(), Some("master"));
+        // Set to show changes, a double-click on master in the linked one's graph compares, and stays there.
+        app.settings.branch_double_click = crate::app::settings::BranchDoubleClick::Compare;
+        app.select(1);
+        app.git_graph.project = Some(1);
+        app.graph_open(branch_ref(&fix, "master"));
+        settle(&mut app, |app| app.project(1).is_some_and(|p| p.comparison.is_some()));
+        let comparison = app.project(1).unwrap().comparison.clone().unwrap();
+        assert!(comparison.fork_point && comparison.title == "master");
+        assert_eq!(app.selected, Some(1));
+        // The branch checked out here is not compared with itself: it says so, as a checkout does.
+        app.project_mut(1).unwrap().comparison = None;
+        app.graph_open(branch_ref(&fix, "fix-errors"));
+        assert!(app.project(1).unwrap().comparison.is_none());
+    }
+
+    /// A file that clashed can be taken whole from either side, also once it was added, until the merge is done; the side
+    /// that deleted it says what comes of it (discussion 156).
+    #[test]
+    fn either_side_of_a_conflict_is_offered_until_the_merge_is_done() {
+        if !git::is_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+        let commit = |message: &str| {
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-q", "-m", message]);
+        };
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [("user.name", "Test Author"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
+            git(&root, &["config", key, value]);
+        }
+        write("both.txt", "start\n");
+        write("gone.txt", "of gone.txt\n");
+        write("lamp.bin", "\0start");
+        commit("Start");
+        git(&root, &["checkout", "-q", "-b", "other"]);
+        write("both.txt", "theirs\n");
+        write("lamp.bin", "\0theirs");
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        commit("Theirs");
+        git(&root, &["checkout", "-q", "main"]);
+        write("both.txt", "ours\n");
+        write("gone.txt", "ours\n");
+        write("lamp.bin", "\0ours");
+        commit("Ours");
+        assert!(git::run(&root, ["merge", "-q", "other"]).is_err(), "it stops at the conflicts");
+
+        let mut app = App::new(Settings::load(&dir.path().join("settings.ini")));
+        app.projects = vec![Project::new(1, root.clone())];
+        app.next_project_id = 2;
+        app.selected = Some(1);
+        let change = |app: &App, path: &str| app.projects[0].changes().iter().find(|c| c.path == path).cloned();
+        let is = |path: &'static str, kind: ChangeKind| move |app: &App| !app.projects[0].is_refreshing && change(app, path).map(|c| c.kind) == Some(kind);
+        let text = |path: &str| std::fs::read_to_string(root.join(path)).unwrap_or_default();
+        let (ours, theirs) = (l("Keep HEAD’s Version", "保留 HEAD 的版本"), l("Take Incoming Version", "采用传入的版本"));
+        let titles = |app: &App, path: &str| side_items(&change(app, path).unwrap(), 1).into_iter().map(|item| item.title).collect::<Vec<_>>();
+        // Picks a side's item and says yes. Returns what was asked.
+        let pick = |app: &mut App, path: &str, index: usize| {
+            let item = side_items(&change(app, path).unwrap(), 1).swap_remove(index);
+            (item.action.unwrap())(app);
+            let message = app.dialog.as_ref().unwrap().message.clone();
+            app.answer_dialog(true);
+            message
+        };
+
+        app.projects[0].refresh();
+        settle(&mut app, is("gone.txt", ChangeKind::Conflicted));
+        // The bar over a file without markers says how the sides differ, never that nothing is left to do.
+        for (path, conflicts, whole) in [("both.txt", 1, None), ("gone.txt", 0, Some((true, false))), ("lamp.bin", 0, Some((true, true)))] {
+            app.projects[0].selected_change_id = Some(ChangeRow::file_id(path));
+            app.sync_viewer();
+            settle(&mut app, |app| app.viewer.request.as_ref().is_some_and(|r| r.path == path) && !app.viewer.is_loading);
+            let request = app.viewer.request.clone().unwrap();
+            assert_eq!((app.viewer.conflict_count, app.whole_conflict(&request, 1).map(|sides| (sides.ours, sides.theirs))), (conflicts, whole), "{path}");
+        }
+        assert_eq!(titles(&app, "both.txt"), [ours.clone(), theirs.clone()]);
+        assert_eq!(titles(&app, "gone.txt"), [ours.clone(), theirs.clone() + &l(" (Deletes the File)", "（会删除文件）")]);
+        let message = pick(&mut app, "gone.txt", 1);
+        assert!(message.starts_with(&l("This side has no such file", "这一边没有这个文件")), "{message}");
+        settle(&mut app, is("gone.txt", ChangeKind::Deleted));
+        assert!(!root.join("gone.txt").exists());
+
+        // Added with its markers, and taken from there; then the other side of the first one after all.
+        git(&root, &["add", "both.txt"]);
+        app.projects[0].refresh();
+        settle(&mut app, is("both.txt", ChangeKind::Modified));
+        assert_eq!(titles(&app, "both.txt"), [ours, theirs]);
+        let message = pick(&mut app, "both.txt", 1);
+        assert!(message.starts_with(&l("The other side’s changes", "另一边对这个文件的改动")), "{message}");
+        settle(&mut app, |_| text("both.txt") == "theirs\n");
+        pick(&mut app, "gone.txt", 0);
+        settle(&mut app, |app| text("gone.txt") == "ours\n" && change(app, "gone.txt").is_none());
+
+        // The merge is done: only a change now.
+        commit("Merged");
+        write("both.txt", "later\n");
+        app.projects[0].refresh();
+        settle(&mut app, |app| app.projects[0].status.operation.is_none() && !app.projects[0].is_refreshing);
+        assert_eq!(change(&app, "both.txt").map(|c| (c.kind, c.conflict)), Some((ChangeKind::Modified, None)));
     }
 }

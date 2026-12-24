@@ -105,7 +105,7 @@ extension AppStore {
         case .file: return true
         // The working tree beside the index (#35) is still the working tree.
         case .worktree(let base): return side == .right && (!request.isAgainstHead || base == Git.indexRev)
-        case .commit, .staged, .revision: return false
+        case .commit, .staged, .revision, .folders: return false
         }
     }
 
@@ -178,6 +178,7 @@ extension AppStore {
                 return HistoryFilter(path: request.oldPath ?? request.path, lines: oneBased(lines.range), rev: parent)
             }
             return HistoryFilter(path: request.path, lines: oneBased(lines.range), rev: hash)
+        case .folders: return nil
         case .revision(let hash):
             // The file as a commit has it (#119): like the right side of that commit's diff.
             guard let lines else {
@@ -378,9 +379,10 @@ extension AppStore {
             self?.checkoutRevision(commit.hash, title: commit.shortHash, in: project)
         })
         menu.addItem(.separator())
-        addHistoryEditItems(to: menu, commit: commit, commits: menuCommits(commit, picked: project.selectedCommitIDs, in: project.commits),
-                            list: project.commits, project: project)
+        let picked = menuCommits(commit, picked: project.selectedCommitIDs, in: project.commits)
+        addHistoryEditItems(to: menu, commit: commit, commits: picked, list: project.commits, project: project)
         menu.addItem(.separator())
+        addPatchItems(to: menu, .commits(picked), in: project)
         menu.addItem(ClosureMenuItem(L("Export Archive…", "导出压缩包…")) { [weak self] in
             self?.exportArchive(commit.hash, title: commit.shortHash, in: project)
         })
@@ -399,7 +401,7 @@ extension AppStore {
             guard let self, let filter = self.historyFilter(for: request, lines: nil, in: project) else { return }
             self.showHistory(filter, in: project)
         }
-        history.isEnabled = historyFilter(for: request, lines: nil, in: project) != nil
+        history.isAvailable = historyFilter(for: request, lines: nil, in: project) != nil
         menu.addItem(history)
         menu.addItem(.separator())
         addCopyPathItems(to: menu, paths: [change.path], in: project.url)
@@ -417,16 +419,16 @@ extension AppStore {
         guard let request = viewer.request, request.root == project.url else { return }
         let annotate = ClosureMenuItem(L("Annotate with Git Blame", "逐行追溯 (Blame)")) { [weak self] in self?.viewer.toggleAnnotate() }
         annotate.state = viewer.annotating ? .on : .off
-        annotate.isEnabled = viewer.annotating || viewer.canAnnotate
+        annotate.isAvailable = viewer.annotating || viewer.canAnnotate
         menu.addItem(annotate)
         let file = ClosureMenuItem(L("Show History", "查看历史")) { [weak self] in self?.showHistoryForCurrentFile() }
-        file.isEnabled = historyFilter(for: request, lines: nil, in: project) != nil
+        file.isAvailable = historyFilter(for: request, lines: nil, in: project) != nil
         menu.addItem(file)
         if let canvas = viewer.container?.canvas, let lines = canvas.selectedLines(), canvas.selectedText() != nil {
             let selection = ClosureMenuItem(L("Show History for Selection", "查看所选内容的历史")) { [weak self] in
                 self?.showHistoryForSelection()
             }
-            selection.isEnabled = selectionMayHaveHistory(request, lines, in: project)
+            selection.isAvailable = selectionMayHaveHistory(request, lines, in: project)
             menu.addItem(selection)
         }
         menu.addItem(.separator())

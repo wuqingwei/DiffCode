@@ -7,10 +7,11 @@ use crate::app::project::{ProjectId, ProjectTab};
 use crate::app::viewer::ViewerEvent;
 use crate::app::{ids, App, ClipboardCommand};
 use crate::canvas::CanvasAction;
-use crate::core::diff::{Content, Source};
+use crate::core::diff::{Content, DiffRequest, Source};
+use crate::core::git::ChangeKind;
 use crate::core::lang::l;
 use crate::core::lf;
-use crate::core::remote::ConflictBase;
+use crate::core::remote::{ConflictBase, ConflictSide};
 use crate::core::util::{date_time_text, relative_text};
 use crate::geom::{Color, Point, Rect, Size};
 use crate::icons::Icon;
@@ -35,7 +36,7 @@ pub struct ImageCache {
 pub fn viewer_panel(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn Platform, rect: Rect) {
     // A file opened on its own shows with no project too, where the welcome would be.
     let id = app.selected;
-    if id.is_none() && !app.viewer.loose {
+    if id.is_none() && !app.viewer.loose && app.folders.is_none() {
         return;
     }
     let t = ui.theme;
@@ -61,15 +62,15 @@ pub fn viewer_panel(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &m
 fn viewer_body(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dyn Platform, id: Option<ProjectId>, mut area: Rect) {
     let t = ui.theme;
     let url = id.and_then(|id| app.project(id)).map(|p| p.url.clone());
-    let conflict_path = app
+    let in_conflict = app
         .viewer
         .request
         .as_ref()
-        .filter(|r| app.viewer.shows_conflicts() && Some(&r.root) == url.as_ref())
-        .map(|r| r.path.clone());
-    if let (Some(path), Some(id)) = (conflict_path, id) {
+        .filter(|r| (app.viewer.shows_conflicts() || app.viewer.shows_staged_conflicts()) && Some(&r.root) == url.as_ref())
+        .cloned();
+    if let (Some(request), Some(id)) = (in_conflict, id) {
         let bar = area.take_top(t.s(36.0));
-        conflict_bar(app, ui, id, &path, bar);
+        conflict_bar(app, ui, id, &request, bar);
     }
     if app.viewer.find_visible {
         let bar = area.take_top(t.s(34.0));
@@ -77,6 +78,9 @@ fn viewer_body(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dy
     }
     // The canvas.
     let focused = ui.has_focus(ids::canvas());
+    if app.viewer.request.is_none() && app.folders.is_some() {
+        return;
+    }
     if app.viewer.request.is_none() {
         empty_state(app, ui, id, area);
         return;
@@ -120,7 +124,7 @@ fn viewer_body(app: &mut App, vs: &mut ViewState, ui: &mut Ui, platform: &mut dy
 
 /// The text of a file or of a comparison: the code view, and for Markdown (#42) what it reads as, in the code's
 /// place or beside it.
-fn text_content(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, area: Rect) {
+pub(super) fn text_content(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, area: Rect) {
     let t = ui.theme;
     app.viewer.prepare_markdown(t);
     let mode = app.viewer.markdown_mode.filter(|_| app.viewer.markdown.is_some()).unwrap_or(MarkdownMode::Source);
@@ -163,19 +167,19 @@ fn text_content(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, area: R
 
     let mut actions = Vec::new();
     if let Some(code) = code_area.as_mut() {
-        let titles = app.viewer.document().filter(|d| !d.is_plain_file).map(|d| (d.left_title.clone(), d.right_title.clone()));
+        let titles = app.viewer.document().filter(|d| !d.is_plain_file).map(|d| d.titles(|| app.counted_on_screen()));
         if let Some((left, right)) = titles {
             let bar = code.take_top(t.s(22.0));
             // The canvas below is as wide as the bar: the titles follow the line between the sides wherever it was dragged.
             let half = app.viewer.canvas.pane_width_in(bar.w);
-            pane_titles(ui, bar, &left, &right, app.settings.unified, half);
+            pane_titles(ui, bar, &left, &right, app.viewer.unified, half);
         }
         let focused = ui.has_focus(ids::canvas());
         if focused {
             app.viewer.canvas.handle_input(ui, platform.clipboard());
         }
         // Turning the wheel on past an end moves to the file beyond it (PR #50): named as a turn reaches an end.
-        app.viewer.canvas.set_pulls_into_files(app.settings.scroll_into_next_file);
+        app.viewer.canvas.set_pulls_into_files(app.settings.scroll_into_next_file && !app.compares_texts());
         if matches!(ui.event, Some(crate::input::Event::Wheel { .. })) && app.viewer.canvas.wheel_may_pull() {
             app.viewer.canvas.neighbour_files = (app.peek_file(-1), app.peek_file(1));
         }
@@ -295,7 +299,9 @@ fn viewer_header(app: &mut App, ui: &mut Ui, id: Option<ProjectId>, rect: Rect, 
         let shows_code = markdown != Some(MarkdownMode::Rendered);
         let kept = if markdown.is_some() { 4.0 } else { 0.0 };
         let fits = |right: f32, count: f32| fits(right, count + kept);
-        if is_text && shows_code && fits(right, 1.0) {
+        // Two folders (#146) are in no history to blame, and their list has a file picked while it has any.
+        let folders = app.folders.is_some();
+        if is_text && shows_code && !folders && fits(right, 1.0) {
             let annotating = app.viewer.annotating;
             let available = annotating || app.viewer.can_annotate();
             let r = next(&mut right);
@@ -330,17 +336,19 @@ fn viewer_header(app: &mut App, ui: &mut Ui, id: Option<ProjectId>, rect: Rect, 
         if is_diff && !shows_code && fits(right, 2.0) {
             step_buttons(app, ui, &mut right);
         }
-        if is_diff && shows_code && fits(right, 3.0) {
+        if is_diff && shows_code && fits(right, 2.0) {
             divider(ui, &mut right);
             let ws = app.settings.ignore_whitespace;
             if icon_button(ui, Id::new("viewer-ws"), next(&mut right), Icon::TextWholeWord, &app.tip(l("Ignore Whitespace", "忽略空白差异"), "view.whitespace"), true, ws).clicked {
                 app.toggle_whitespace();
             }
-            let unified = app.settings.unified;
-            if icon_button(ui, Id::new("viewer-unified"), next(&mut right), Icon::SplitHorizontal, &app.tip(l("Unified", "合并视图"), "view.unified"), true, unified).clicked && !unified {
-                app.toggle_unified();
-            }
-            if icon_button(ui, Id::new("viewer-split"), next(&mut right), Icon::SplitVertical, &app.tip(l("Side-by-Side", "并排视图"), "view.unified"), true, !unified).clicked && unified {
+            // The view that shows; a click changes to the other (D#156).
+            let (icon, tip) = if app.settings.unified {
+                (Icon::SplitHorizontal, l("Unified · click for side by side", "合并视图 · 点击切换为并排"))
+            } else {
+                (Icon::SplitVertical, l("Side by side · click for unified", "并排视图 · 点击切换为合并"))
+            };
+            if icon_button(ui, Id::new("viewer-unified"), next(&mut right), icon, &app.tip(tip, "view.unified"), true, false).clicked {
                 app.toggle_unified();
             }
             if fits(right, 2.0) {
@@ -367,7 +375,7 @@ fn viewer_header(app: &mut App, ui: &mut Ui, id: Option<ProjectId>, rect: Rect, 
             }
         }
         // Closes the file on screen (#87), as the terminal's ✕ closes its tab; with tabs, their own ✕ do.
-        if tabbed.is_none() && fits(right, 1.0) {
+        if tabbed.is_none() && !folders && fits(right, 1.0) {
             let r = next(&mut right);
             let hover = ui.interact(Id::new("viewer-close"), r);
             if hover.hovered {
@@ -400,19 +408,7 @@ fn viewer_header(app: &mut App, ui: &mut Ui, id: Option<ProjectId>, rect: Rect, 
 
     // What follows the name, measured first so the name gets what is left.
     let doc_stats = app.viewer.document().filter(|d| matches!(d.content, Content::Text) && !d.is_plain_file).map(|d| (d.additions(), d.deletions()));
-    let difference = if app.viewer.hunk_count() > 0 && doc_stats.is_some() {
-        let total = app.viewer.hunk_count();
-        Some(match app.viewer.focused_hunk() {
-            Some(f) => {
-                let n = f + 1;
-                lf!("{n} of {total} differences", "第 {n} / {total} 处差异")
-            }
-            None if total == 1 => l("1 difference", "1 处差异"),
-            None => lf!("{total} differences", "{total} 处差异"),
-        })
-    } else {
-        None
-    };
+    let difference = doc_stats.and_then(|_| difference_label(app));
     let small = t.font(11.0);
     let name = crate::core::util::file_name(&request.path).to_string();
     // A file opened on its own is named with the folder it is in, as it is in no project.
@@ -420,7 +416,7 @@ fn viewer_header(app: &mut App, ui: &mut Ui, id: Option<ProjectId>, rect: Rect, 
     let directory = if loose {
         request.root.to_string_lossy().into_owned()
     } else {
-        request.path.rfind('/').map(|i| request.path[..i].to_string()).unwrap_or_default()
+        crate::core::util::parent_dir(&request.path).to_string()
     };
     let name_font = t.font_w(13.0, Weight::Semibold);
     // What does not fit beside the name gives way: the difference count first, then the line counts, then the chip.
@@ -519,25 +515,47 @@ fn viewer_header(app: &mut App, ui: &mut Ui, id: Option<ProjectId>, rect: Rect, 
         ui.label_with(Rect::new(chip.x + t.s(6.0) + icon + t.s(3.0), chip.y, w + 1.0, chip.h), reason, font, t.text3, Align::Left, Overflow::Ellipsis);
         x = chip.right() + t.s(8.0);
     }
-    if let Some((added, deleted)) = doc_stats {
-        let font = t.mono(11.0).weight(Weight::Medium);
-        let mut parts: Vec<(String, Color)> = Vec::new();
-        if added > 0 {
-            parts.push((format!("+{added}"), t.added));
-        }
-        if deleted > 0 {
-            parts.push((format!("−{deleted}"), t.removed));
-        }
-        for (text, color) in parts {
-            let w = ui.text_width(&text, font).ceil();
-            ui.label_with(Rect::new(x, rect.y, w + 1.0, rect.h), &text, font, color, Align::Left, Overflow::Clip);
-            x += w + t.s(5.0);
-        }
-        x += t.s(3.0);
+    if let Some(counts) = doc_stats {
+        x = line_counts(ui, x, rect, counts);
     }
     if let Some(d) = difference {
         ui.label(Rect::new(x, rect.y, (end - x).max(0.0), rect.h), &d, small, t.text3);
     }
+}
+
+/// "3 differences", or which of them F7 is at; None when there are none.
+pub(super) fn difference_label(app: &App) -> Option<String> {
+    let total = app.viewer.hunk_count();
+    if total == 0 {
+        return None;
+    }
+    Some(match app.viewer.focused_hunk() {
+        Some(f) => {
+            let n = f + 1;
+            lf!("{n} of {total} differences", "第 {n} / {total} 处差异")
+        }
+        None if total == 1 => l("1 difference", "1 处差异"),
+        None => lf!("{total} differences", "{total} 处差异"),
+    })
+}
+
+/// The lines added and deleted, "+5 −2", in a header's line from `x`; returns where what follows them goes.
+pub(super) fn line_counts(ui: &mut Ui, mut x: f32, rect: Rect, (added, deleted): (usize, usize)) -> f32 {
+    let t = ui.theme;
+    let font = t.mono(11.0).weight(Weight::Medium);
+    let mut parts: Vec<(String, Color)> = Vec::new();
+    if added > 0 {
+        parts.push((format!("+{added}"), t.added));
+    }
+    if deleted > 0 {
+        parts.push((format!("−{deleted}"), t.removed));
+    }
+    for (text, color) in parts {
+        let w = ui.text_width(&text, font).ceil();
+        ui.label_with(Rect::new(x, rect.y, w + 1.0, rect.h), &text, font, color, Align::Left, Overflow::Clip);
+        x += w + t.s(5.0);
+    }
+    x + t.s(3.0)
 }
 
 // MARK: - Tabs (#120)
@@ -853,38 +871,91 @@ fn difference_text(app: &App) -> Option<String> {
 
 // MARK: - Bars
 
-/// Over a file git is merging: how many conflicts are left, which version the left side shows, and Mark as Resolved.
-fn conflict_bar(app: &mut App, ui: &mut Ui, id: ProjectId, path: &str, rect: Rect) {
+/// Over a file git is merging: how many conflicts are left, which version the left side shows, and Mark as Resolved; one
+/// that git could write no markers into says how the sides differ instead, and has a button for each. Over one that git
+/// takes for resolved while its conflict markers are still in it (D#156): that they are.
+fn conflict_bar(app: &mut App, ui: &mut Ui, id: ProjectId, request: &DiffRequest, rect: Rect) {
     let t = ui.theme;
     let count = app.viewer.conflict_count;
-    let tint = if count > 0 { Color::hex(0xF0A030) } else { t.added };
+    let whole = app.whole_conflict(request, id);
+    let is_open = count > 0 || whole.is_some();
+    let tint = if is_open { Color::hex(0xF0A030) } else { t.added };
     ui.fill(rect, tint.alpha(0.1));
     ui.hline(rect.x, rect.bottom() - 1.0, rect.w, t.hairline);
     let cy = rect.center().y;
+    let is_conflicted = request.kind == Some(ChangeKind::Conflicted);
+    let is_staged = request.is_staged();
+
+    // The buttons, from the right: each leaves `end` where the rest has to stop. Returns whether it was clicked.
+    let mut end = rect.right() - t.s(12.0);
+    let mut button = |ui: &mut Ui, id: &str, label: String, prominent: bool| {
+        let font = t.font_w(11.5, Weight::Semibold);
+        let w = ui.text_width(&label, font).ceil() + t.s(20.0);
+        let b = Rect::new(end - w, cy - t.s(12.0), w, t.s(24.0));
+        let r = ui.interact(Id::new(id), b);
+        let (fill, color) = if prominent { (t.accent, t.on_accent) } else { (t.text.alpha(0.1), t.text) };
+        ui.round(b, t.s(6.0), if r.hovered { t.hover.over(fill) } else { fill });
+        ui.label_with(b, &label, font, color, Align::Center, Overflow::Clip);
+        end = b.x - t.s(8.0);
+        r.clicked
+    };
+    if whole.is_some() {
+        if button(ui, "take-incoming", l("Take Incoming", "采用传入的"), false) {
+            app.take_side(ConflictSide::Theirs, request.path.clone(), id);
+        }
+        if button(ui, "keep-head", l("Keep HEAD’s", "保留 HEAD 的"), false) {
+            app.take_side(ConflictSide::Ours, request.path.clone(), id);
+        }
+    } else if is_conflicted {
+        if button(ui, "mark-resolved", l("Mark as Resolved", "标记为已解决"), count == 0) {
+            app.mark_resolved(request.path.clone(), id);
+        }
+    } else if is_staged && button(ui, "unstage-to-resolve", l("Unstage", "取消暂存"), false) {
+        app.unstage_to_resolve(&request.path, id);
+    }
+
     let mut x = rect.x + t.s(12.0);
     let icon = t.s(13.0);
-    ui.icon(if count > 0 { Icon::Warning } else { Icon::CheckmarkCircle }, Rect::new(x, cy - icon / 2.0, icon, icon), tint);
+    ui.icon(if is_open { Icon::Warning } else { Icon::CheckmarkCircle }, Rect::new(x, cy - icon / 2.0, icon, icon), tint);
     x += icon + t.s(10.0);
-    let title = match count {
-        0 => l("No conflicts left", "冲突已全部处理"),
-        1 => l("1 conflict", "1 处冲突"),
-        n => lf!("{n} conflicts", "{n} 处冲突"),
+    let title = match (whole.map(|sides| (sides.ours, sides.theirs)), count) {
+        (Some((true, true)), _) => l("Changed on both sides", "两边都改了这个文件"),
+        (Some((true, false)), _) => l("Not on the incoming side", "传入的一边没有这个文件"),
+        (Some((false, true)), _) => l("Not in HEAD", "HEAD 没有这个文件"),
+        (Some((false, false)), _) => l("Not on either side", "两边都没有这个文件"),
+        (None, 0) => l("No conflicts left", "冲突已全部处理"),
+        (None, 1) => l("1 conflict", "1 处冲突"),
+        (None, n) => lf!("{n} conflicts", "{n} 处冲突"),
     };
     let font = t.font_w(12.0, Weight::Semibold);
-    let w = ui.text_width(&title, font).ceil();
-    ui.label_with(Rect::new(x, rect.y, w + 1.0, rect.h), &title, font, t.text, Align::Left, Overflow::Clip);
+    let w = (ui.text_width(&title, font).ceil() + 1.0).min((end - x).max(0.0));
+    ui.label_with(Rect::new(x, rect.y, w, rect.h), &title, font, t.text, Align::Left, Overflow::Ellipsis);
     x += w + t.s(10.0);
-    let left = l("Left:", "左侧：");
-    let w = ui.text_width(&left, t.font(11.5)).ceil();
-    ui.label_with(Rect::new(x, rect.y, w + 1.0, rect.h), &left, t.font(11.5), t.text3, Align::Left, Overflow::Clip);
-    x += w + t.s(6.0);
+    if !is_conflicted {
+        let text = if is_staged {
+            l("Staged with the conflict markers still in it. Unstage it to resolve them here.", "暂存时冲突标记还在文件里，取消暂存后可以在这里解决")
+        } else {
+            l("git takes this file for resolved, but the conflict markers are still in it", "git 已把这个文件当作解决了，但冲突标记还在里面")
+        };
+        ui.label_with(Rect::new(x, rect.y, (end - x).max(0.0), rect.h), &text, t.font(11.5), t.text2, Align::Left, Overflow::Ellipsis);
+        return;
+    }
 
-    // A segmented control: which version the left side shows.
+    // A segmented control, where there is room for it: which version the left side shows.
     let current = app.project(id).map(|p| p.conflict_base).unwrap_or(ConflictBase::Head);
     let seg_font = t.font_w(11.0, Weight::Medium);
     let widths: Vec<f32> = ConflictBase::ALL.iter().map(|b| ui.text_width(&b.title(), seg_font).ceil() + t.s(16.0)).collect();
-    let total: f32 = widths.iter().sum();
-    let seg = Rect::new(x, cy - t.s(11.0), total + t.s(4.0), t.s(22.0));
+    let total = widths.iter().sum::<f32>() + t.s(4.0);
+    if x + total > end {
+        return;
+    }
+    let left = l("Left:", "左侧：");
+    let w = ui.text_width(&left, t.font(11.5)).ceil();
+    if x + w + t.s(6.0) + total <= end {
+        ui.label_with(Rect::new(x, rect.y, w + 1.0, rect.h), &left, t.font(11.5), t.text3, Align::Left, Overflow::Clip);
+        x += w + t.s(6.0);
+    }
+    let seg = Rect::new(x, cy - t.s(11.0), total, t.s(22.0));
     ui.round(seg, t.s(6.0), t.text.alpha(0.08));
     let mut sx = seg.x + t.s(2.0);
     let mut picked = None;
@@ -909,21 +980,9 @@ fn conflict_bar(app: &mut App, ui: &mut Ui, id: ProjectId, path: &str, rect: Rec
         }
         app.sync_viewer();
     }
-
-    let label = l("Mark as Resolved", "标记为已解决");
-    let font = t.font_w(11.5, Weight::Semibold);
-    let w = ui.text_width(&label, font).ceil() + t.s(20.0);
-    let b = Rect::new(rect.right() - t.s(12.0) - w, cy - t.s(12.0), w, t.s(24.0));
-    let r = ui.interact(Id::new("mark-resolved"), b);
-    let (fill, color) = if count == 0 { (t.accent, t.on_accent) } else { (t.text.alpha(0.1), t.text) };
-    ui.round(b, t.s(6.0), if r.hovered { t.hover.over(fill) } else { fill });
-    ui.label_with(b, &label, font, color, Align::Center, Overflow::Clip);
-    if r.clicked {
-        app.mark_resolved(path.to_string(), id);
-    }
 }
 
-fn find_bar(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, rect: Rect) {
+pub(super) fn find_bar(app: &mut App, ui: &mut Ui, platform: &mut dyn Platform, rect: Rect) {
     let t = ui.theme;
     ui.fill(rect, t.panel);
     ui.hline(rect.x, rect.bottom() - 1.0, rect.w, t.hairline);

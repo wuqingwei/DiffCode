@@ -1,8 +1,12 @@
 //! Pieces every panel uses: the keyboard-driven list, section labels, key caps, file icons, the popup look.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
+use crate::app::file_tree::TreeRow;
+use crate::app::listing::{Listing, ListingKey};
+use crate::app::project::Project;
 use crate::core::lang::l;
 use crate::geom::{Color, Point, Rect, Size};
 use crate::icons::Icon;
@@ -15,6 +19,11 @@ use crate::widgets::{scroll_area, Scroll};
 
 // MARK: - View state
 
+pub struct TreeRows {
+    pub rows: Vec<TreeRow>,
+    pub ids: Vec<String>,
+}
+
 /// What the views remember between frames that the models have no reason to know: scroll positions, where a
 /// Shift-extended selection started.
 #[derive(Default)]
@@ -25,6 +34,10 @@ pub struct ViewState {
     seen_prev: HashSet<Id>,
     /// The image on screen, decoded.
     pub images: super::viewer_panel::ImageCache,
+    /// The rows of the file lists on screen, with what they were made from and whether this frame drew them.
+    listings: HashMap<Id, (ListingKey, Rc<Listing>, bool)>,
+    /// The file tree's rows and their ids, the same way.
+    tree: Option<([u64; 5], Rc<TreeRows>, bool)>,
 }
 
 impl ViewState {
@@ -37,6 +50,9 @@ impl ViewState {
 
     pub fn end_frame(&mut self) {
         self.seen_prev = std::mem::take(&mut self.seen);
+        // A list that is no longer on screen gives its rows back.
+        self.listings.retain(|_, (_, _, drawn)| std::mem::take(drawn));
+        self.tree = self.tree.take().filter(|(_, _, drawn)| *drawn).map(|(key, rows, _)| (key, rows, false));
     }
 
     pub fn list(&mut self, id: Id) -> &mut ListMemory {
@@ -45,6 +61,31 @@ impl ViewState {
 
     pub fn scroll(&mut self, id: Id) -> &mut Scroll {
         self.scrolls.entry(id).or_default()
+    }
+
+    /// The rows of the list `id`: those of the last frame while they were made from the same `key`, else `make`'s.
+    pub fn listing(&mut self, id: Id, key: ListingKey, make: impl FnOnce(&ListingKey) -> Listing) -> Rc<Listing> {
+        if let Some((kept, listing, drawn)) = self.listings.get_mut(&id) {
+            if *kept == key {
+                *drawn = true;
+                return listing.clone();
+            }
+        }
+        let listing = Rc::new(make(&key));
+        self.listings.insert(id, (key, listing.clone(), true));
+        listing
+    }
+
+    /// The project's file tree rows: those of the last frame while nothing they are made from was written to.
+    pub fn tree_rows(&mut self, project: &Project) -> Rc<TreeRows> {
+        let key = project.tree_rows_key();
+        let kept = self.tree.take().filter(|(k, _, _)| *k == key).map(|(_, rows, _)| rows);
+        let rows = kept.unwrap_or_else(|| {
+            let rows = project.tree_rows();
+            Rc::new(TreeRows { ids: rows.iter().map(|r| r.id.clone()).collect(), rows })
+        });
+        self.tree = Some((key, rows.clone(), true));
+        rows
     }
 
     /// Forgets a list's scroll position (its rows were replaced by others).
@@ -92,6 +133,27 @@ pub struct ListMemory {
     pending: Option<String>,
     /// The press under way has already started a drag.
     dragged: bool,
+    /// The rows on screen last frame, for a `steady` list, and the place of the first of them.
+    on_screen: Vec<String>,
+    first: usize,
+}
+
+impl ListMemory {
+    /// Whether the rows on screen last frame are no longer the ones at their places. Those still in the list stay where
+    /// they are on screen when others came or went above them; at its very top the list shows what comes.
+    fn hold(&mut self, ids: &[String], row_h: f32) -> bool {
+        if ids.get(self.first..self.first + self.on_screen.len()) == Some(&self.on_screen[..]) {
+            return false;
+        }
+        if self.scroll.offset > 0.0 {
+            let places: HashMap<&str, usize> = self.on_screen.iter().enumerate().map(|(k, id)| (id.as_str(), k)).collect();
+            let topmost = ids.iter().enumerate().filter_map(|(now, id)| Some((*places.get(id.as_str())?, now))).min();
+            if let Some((k, now)) = topmost {
+                self.scroll.offset += (now as f32 - (self.first + k) as f32) * row_h;
+            }
+        }
+        true
+    }
 }
 
 pub struct ListView<'a> {
@@ -110,11 +172,14 @@ pub struct ListView<'a> {
     pub center: bool,
     /// Rows can be dragged out of the window (as files).
     pub draggable: bool,
+    /// The rows on screen stay in place when others come or go above them, as when a file is staged, and the main row
+    /// stays in sight (D#156).
+    pub steady: bool,
 }
 
 impl<'a> ListView<'a> {
     pub fn new(id: Id, rect: Rect, row_h: f32, ids: &'a [String], selection: Option<&'a str>) -> Self {
-        ListView { id, rect, row_h, ids, selection, multi: None, selectable: None, center: false, draggable: false }
+        ListView { id, rect, row_h, ids, selection, multi: None, selectable: None, center: false, draggable: false, steady: false }
     }
 
     pub fn multi(mut self, multi: &'a HashSet<String>) -> Self {
@@ -134,6 +199,11 @@ impl<'a> ListView<'a> {
 
     pub fn draggable(mut self) -> Self {
         self.draggable = true;
+        self
+    }
+
+    pub fn steady(mut self) -> Self {
+        self.steady = true;
         self
     }
 }
@@ -186,9 +256,10 @@ pub fn list(
     let focused = ui.has_focus(view.id);
     let selected_index = view.selection.and_then(|s| view.ids.iter().position(|i| i == s));
 
-    // The main row moved: bring it into view.
+    let held = view.steady && mem.hold(view.ids, view.row_h) && view.selection.is_some_and(|s| mem.on_screen.iter().any(|i| i == s));
+    // The main row moved, or was on screen when the rows changed: bring it into view.
     let moved = view.selection.map(str::to_string) != mem.seen;
-    if (moved || view.center) && view.selection.is_some() {
+    if (moved || held || view.center) && view.selection.is_some() {
         if let Some(i) = selected_index {
             let top = pad + i as f32 * view.row_h;
             if view.center {
@@ -238,6 +309,13 @@ pub fn list(
         let last = (((mem.scroll.offset + rect.h - pad) / view.row_h).ceil().max(0.0) as usize).min(n);
         if last >= n {
             out.at_end = true;
+        }
+        if view.steady {
+            let on_screen = view.ids.get(first..last).unwrap_or_default();
+            if mem.on_screen != on_screen {
+                mem.on_screen = on_screen.to_vec();
+            }
+            mem.first = first;
         }
         for i in first..last {
             let y = rect.y + pad + i as f32 * view.row_h - mem.scroll.offset;
@@ -563,6 +641,12 @@ pub fn folder_icon(ui: &mut Ui, rect: Rect, open: bool, size: f32) {
 
 /// A coloured monogram so projects are recognisable at a glance.
 pub fn avatar(ui: &mut Ui, rect: Rect, name: &str) {
+    let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+    monogram(ui, rect, name, &letter, 0.5);
+}
+
+/// `letters` on the colours of `name`, so tall for the tile's height.
+pub fn monogram(ui: &mut Ui, rect: Rect, name: &str, letters: &str, height: f32) {
     // The same stable hash as the Mac app, so a project wears the same colour on both.
     let (a, b) = tile_colors(name);
     let radius = rect.w * 0.28;
@@ -570,9 +654,8 @@ pub fn avatar(ui: &mut Ui, rect: Rect, name: &str) {
     ui.round(rect, radius, ca.lerp(cb, 0.5));
     // A lighter top left and a darker bottom right, for the gradient's direction.
     ui.round(rect.inset_by(0.0, 0.0, rect.w * 0.45, rect.h * 0.45), radius, ca.alpha(0.55));
-    let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-    let font = crate::paint::Font::ui(rect.h * 0.5).weight(Weight::Bold);
-    ui.label_with(rect, &letter, font, Color::WHITE, Align::Center, Overflow::Clip);
+    let font = crate::paint::Font::ui(rect.h * height).weight(Weight::Bold);
+    ui.label_with(rect, letters, font, Color::WHITE, Align::Center, Overflow::Clip);
 }
 
 /// A commit on no remote yet (#82): an arrow up in a pill, as on the push button, ending at `end` (its right edge and
@@ -865,5 +948,39 @@ pub fn speed_search(ui: &mut Ui, focused: bool, field: &mut TextField) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files are staged, or come and go, above those on screen: these stay where they are (D#156).
+    #[test]
+    fn the_rows_on_screen_stay_in_place() {
+        let files = |range: std::ops::RangeInclusive<usize>| range.map(|i| format!("file{i}")).collect::<Vec<_>>();
+        let list = |parts: &[&[String]]| parts.concat();
+        let changes = vec!["changes".to_string()];
+        // Rows of 20, scrolled by 130: file6, half of it over the edge, to file16.
+        let offset = |scrolled: f32, first: usize, on_screen: Vec<String>, ids: Vec<String>| {
+            let mut mem = ListMemory { first, on_screen, ..Default::default() };
+            mem.scroll.offset = scrolled;
+            mem.hold(&ids, 20.0).then_some(mem.scroll.offset)
+        };
+        let now = |ids: Vec<String>| offset(130.0, 6, files(6..=16), ids);
+        assert_eq!(now(list(&[&changes, &files(1..=40)])), None);
+        // file8 goes to the staged ones, with a header and a folder for them: three more rows above file6.
+        let above: Vec<String> = ["staged", "src", "staged file8", "changes"].map(String::from).to_vec();
+        let staged = list(&[&above, &files(1..=7), &files(9..=40)]);
+        assert_eq!(now(staged.clone()), Some(190.0));
+        assert_eq!(now(list(&[&changes, &files(3..=40)])), Some(90.0));
+        // file6 and file7 are gone: file8 stays where it is, two places on.
+        assert_eq!(now(list(&[&changes, &files(1..=5), &files(8..=40)])), Some(90.0));
+        // Nothing changed above, or none of them is left.
+        assert_eq!(now(list(&[&changes, &files(1..=9), &files(11..=60)])), Some(130.0));
+        assert_eq!(now(files(50..=90)), Some(130.0));
+        // At its very top a list shows what comes.
+        assert_eq!(offset(0.0, 0, list(&[&changes, &files(1..=9)]), staged), Some(0.0));
+        assert_eq!(offset(0.0, 0, Vec::new(), files(1..=9)), None);
     }
 }
