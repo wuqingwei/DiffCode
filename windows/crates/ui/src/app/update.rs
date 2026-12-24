@@ -6,11 +6,9 @@
 //! the package, checks it against the release's SHA256SUMS, installs it (Linux) or has the installer ready (Windows),
 //! and restarts — on Windows by closing and letting the installer open DiffCode again.
 //!
-//! The release is read from our own copy of it first (`MIRROR`, written by `release/publish_downloads_r2.sh`), whose
-//! packages download from the same place: GitHub cannot be reached everywhere — where the connection to it fails, the
-//! check said "the secure connection failed". GitHub's API answers when the copy cannot be read; Download then opens
-//! the release page. Either way only a release that already carries the build for this system counts, so nobody is
-//! sent to a page without it while the release is still being built.
+//! This fork (wuqingwei/DiffCode, the Ubuntu 20.04 build) reads its own GitHub releases: the latest one counts only
+//! once it already carries the build for this system, so nobody is sent to a page without it while the release is
+//! still being built. `DIFFCODE_UPDATE_URL` can point at a `latest.json` of one's own instead.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -23,14 +21,13 @@ use crate::core::lf;
 use crate::icons::Icon;
 use crate::platform::{HttpDownload, HttpGet, UpdateInstall};
 
-pub const LATEST: &str = "https://api.github.com/repos/ihou/DiffCode/releases/latest";
-/// Our copy of the latest release: its version, page, packages and what is new.
-pub const MIRROR: &str = "https://r2-public.nanshanbei.com/diffcode/releases/latest.json";
-const RELEASE_PAGE: &str = "https://github.com/ihou/DiffCode/releases/tag/";
+pub const LATEST: &str = "https://api.github.com/repos/wuqingwei/DiffCode/releases/latest";
+const RELEASE_PAGE: &str = "https://github.com/wuqingwei/DiffCode/releases/tag/";
+const DOWNLOAD: &str = "https://github.com/wuqingwei/DiffCode/releases/download/";
 /// What a release must carry to be offered here: the Windows installer, or the Linux package for this processor.
 fn package() -> String {
     if cfg!(target_os = "linux") {
-        format!("DiffCode-linux-{}.tar.gz", std::env::consts::ARCH)
+        format!("DiffCode-linux-{}-ubuntu2004.tar.gz", std::env::consts::ARCH)
     } else {
         "DiffCode-Setup-x64.exe".into()
     }
@@ -38,7 +35,7 @@ fn package() -> String {
 /// The release's checksums of the packages for this system, beside them.
 fn checksums() -> &'static str {
     if cfg!(target_os = "linux") {
-        "SHA256SUMS-linux.txt"
+        "SHA256SUMS-ubuntu2004.txt"
     } else {
         "SHA256SUMS-windows.txt"
     }
@@ -162,7 +159,13 @@ fn parse_release_for(json: &str, package: &str) -> Result<Option<Release>, Strin
     if !json.contains(&format!("\"{package}\"")) {
         return Ok(None);
     }
-    Ok(Some(Release { version: tag.trim_start_matches('v').to_string(), page: format!("{RELEASE_PAGE}{tag}"), download: None, notes: Vec::new(), size: None }))
+    Ok(Some(Release {
+        version: tag.trim_start_matches('v').to_string(),
+        page: format!("{RELEASE_PAGE}{tag}"),
+        download: Some(format!("{DOWNLOAD}{tag}/{package}")),
+        notes: Vec::new(),
+        size: None,
+    }))
 }
 
 /// The latest release from our copy's `latest.json`: None when it does not carry the build for this system yet.
@@ -188,15 +191,15 @@ fn number_in(json: &str, object: &str, name: &str) -> Option<u64> {
     rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
 }
 
-/// Where the latest release is read: our copy, and GitHub when the copy cannot be read. The copy's error is the one
-/// told when neither answers.
+/// Where the latest release is read: this fork's GitHub releases, or a latest.json of one's own when
+/// DIFFCODE_UPDATE_URL names one.
 fn latest_release(http: &HttpGet) -> Result<Option<Release>, String> {
-    // DIFFCODE_UPDATE_URL: another latest.json, to try an update from a server of one's own.
-    let mirror = std::env::var("DIFFCODE_UPDATE_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| MIRROR.to_string());
-    match http(&mirror).and_then(|json| parse_mirror(&json)) {
-        Ok(release) => Ok(release),
-        Err(e) => http(LATEST).and_then(|json| parse_release(&json)).map_err(|_| e),
+    if let Ok(url) = std::env::var("DIFFCODE_UPDATE_URL") {
+        if !url.is_empty() {
+            return http(&url).and_then(|json| parse_mirror(&json));
+        }
     }
+    http(LATEST).and_then(|json| parse_release(&json))
 }
 
 /// The strings of the first `"name": ["…", "…"]` in `json` (no escapes are expected).
@@ -528,12 +531,13 @@ mod tests {
 
     #[test]
     fn reads_the_release() {
-        let json = r#"{"url":"x","html_url":"https://github.com/ihou/DiffCode/releases/tag/v0.3.1","tag_name" : "v0.3.1",
+        let json = r#"{"url":"x","html_url":"https://github.com/wuqingwei/DiffCode/releases/tag/v0.3.1","tag_name" : "v0.3.1",
             "author":{"html_url":"https://github.com/someone"},
             "assets":[{"name":"DiffCode.pkg"},{"name": "DiffCode-Setup-x64.exe","browser_download_url":"u"}]}"#;
         let r = parse_release_for(json, "DiffCode-Setup-x64.exe").unwrap().unwrap();
         assert_eq!(r.version, "0.3.1");
-        assert_eq!(r.page, "https://github.com/ihou/DiffCode/releases/tag/v0.3.1");
+        assert_eq!(r.page, "https://github.com/wuqingwei/DiffCode/releases/tag/v0.3.1");
+        assert_eq!(r.download.as_deref(), Some("https://github.com/wuqingwei/DiffCode/releases/download/v0.3.1/DiffCode-Setup-x64.exe"));
         // Published, but the Windows build is not attached yet.
         assert_eq!(parse_release_for(r#"{"tag_name":"v0.3.2","assets":[{"name":"DiffCode.pkg"}]}"#, "DiffCode-Setup-x64.exe"), Ok(None));
         assert!(parse_release(r#"{"message":"API rate limit exceeded"}"#).is_err());
@@ -543,21 +547,21 @@ mod tests {
     fn linux_waits_for_its_own_package() {
         // The Windows installer is up, the Linux packages are still being built.
         let windows_only = r#"{"tag_name":"v0.5.0","assets":[{"name":"DiffCode-Setup-x64.exe"}]}"#;
-        assert_eq!(parse_release_for(windows_only, "DiffCode-linux-x86_64.tar.gz"), Ok(None));
-        let both = r#"{"tag_name":"v0.5.0","assets":[{"name":"DiffCode-Setup-x64.exe"},{"name":"DiffCode-linux-x86_64.tar.gz"}]}"#;
-        assert_eq!(parse_release_for(both, "DiffCode-linux-x86_64.tar.gz").unwrap().map(|r| r.version), Some("0.5.0".into()));
+        assert_eq!(parse_release_for(windows_only, "DiffCode-linux-x86_64-ubuntu2004.tar.gz"), Ok(None));
+        let both = r#"{"tag_name":"v0.5.0-ubuntu2004","assets":[{"name":"DiffCode-Setup-x64.exe"},{"name":"DiffCode-linux-x86_64-ubuntu2004.tar.gz"}]}"#;
+        assert_eq!(parse_release_for(both, "DiffCode-linux-x86_64-ubuntu2004.tar.gz").unwrap().map(|r| r.version), Some("0.5.0-ubuntu2004".into()));
         // An Arm machine wants the Arm package.
-        assert_eq!(parse_release_for(both, "DiffCode-linux-aarch64.tar.gz"), Ok(None));
+        assert_eq!(parse_release_for(both, "DiffCode-linux-aarch64-ubuntu2004.tar.gz"), Ok(None));
         assert!(package().starts_with("DiffCode-"));
     }
 
-    /// What `release/publish_downloads_r2.sh` writes.
+    /// A latest.json of one's own, for DIFFCODE_UPDATE_URL.
     const MIRRORED: &str = r#"{
   "version": "0.18.0",
-  "page": "https://github.com/ihou/DiffCode/releases/tag/v0.18.0",
+  "page": "https://github.com/wuqingwei/DiffCode/releases/tag/v0.18.0",
   "files": {
-    "DiffCode-Setup-x64.exe": "https://r2-public.nanshanbei.com/diffcode/releases/0.18.0/DiffCode-Setup-x64.exe",
-    "DiffCode-linux-x86_64.tar.gz": "https://r2-public.nanshanbei.com/diffcode/releases/0.18.0/DiffCode-linux-x86_64.tar.gz"
+    "DiffCode-Setup-x64.exe": "https://example.com/diffcode/releases/0.18.0/DiffCode-Setup-x64.exe",
+    "DiffCode-linux-x86_64-ubuntu2004.tar.gz": "https://example.com/diffcode/releases/0.18.0/DiffCode-linux-x86_64-ubuntu2004.tar.gz"
   },
   "notes_en": ["Prominent scroll bars", "Update checks without GitHub"],
   "notes_zh": ["醒目的滚动条", "检查更新不再依赖 GitHub"]
@@ -567,41 +571,37 @@ mod tests {
     fn reads_our_copy_of_the_release() {
         let r = parse_mirror_for(MIRRORED, "DiffCode-Setup-x64.exe", false).unwrap().unwrap();
         assert_eq!(r.version, "0.18.0");
-        assert_eq!(r.page, "https://github.com/ihou/DiffCode/releases/tag/v0.18.0");
-        assert_eq!(r.download.as_deref(), Some("https://r2-public.nanshanbei.com/diffcode/releases/0.18.0/DiffCode-Setup-x64.exe"));
+        assert_eq!(r.page, "https://github.com/wuqingwei/DiffCode/releases/tag/v0.18.0");
+        assert_eq!(r.download.as_deref(), Some("https://example.com/diffcode/releases/0.18.0/DiffCode-Setup-x64.exe"));
         assert_eq!(r.notes, vec!["Prominent scroll bars", "Update checks without GitHub"]);
-        let zh = parse_mirror_for(MIRRORED, "DiffCode-linux-x86_64.tar.gz", true).unwrap().unwrap();
-        assert_eq!(zh.download.as_deref(), Some("https://r2-public.nanshanbei.com/diffcode/releases/0.18.0/DiffCode-linux-x86_64.tar.gz"));
+        let zh = parse_mirror_for(MIRRORED, "DiffCode-linux-x86_64-ubuntu2004.tar.gz", true).unwrap().unwrap();
+        assert_eq!(zh.download.as_deref(), Some("https://example.com/diffcode/releases/0.18.0/DiffCode-linux-x86_64-ubuntu2004.tar.gz"));
         assert_eq!(zh.notes, vec!["醒目的滚动条", "检查更新不再依赖 GitHub"]);
         // Not carrying this system's package (yet): nothing to offer.
-        assert_eq!(parse_mirror_for(MIRRORED, "DiffCode-linux-aarch64.tar.gz", false), Ok(None));
+        assert_eq!(parse_mirror_for(MIRRORED, "DiffCode-linux-aarch64-ubuntu2004.tar.gz", false), Ok(None));
         // Something else answered (a captive portal's page, an error).
         assert!(parse_mirror_for("<html>Sign in</html>", "DiffCode-Setup-x64.exe", false).is_err());
         // No notes: none shown.
         let bare = r#"{"version":"0.18.1","files":{"DiffCode-Setup-x64.exe":"u"}}"#;
         let r = parse_mirror_for(bare, "DiffCode-Setup-x64.exe", false).unwrap().unwrap();
-        assert_eq!((r.page.as_str(), r.notes.len()), ("https://github.com/ihou/DiffCode/releases/tag/v0.18.1", 0));
+        assert_eq!((r.page.as_str(), r.notes.len()), ("https://github.com/wuqingwei/DiffCode/releases/tag/v0.18.1", 0));
     }
 
     #[test]
-    fn github_answers_when_our_copy_cannot_be_read() {
-        let github = r#"{"tag_name":"v0.18.0","assets":[{"name":"DiffCode-Setup-x64.exe"},{"name":"DiffCode-linux-x86_64.tar.gz"},{"name":"DiffCode-linux-aarch64.tar.gz"}]}"#;
-        let fake = |mirror: Result<&'static str, &'static str>, hub: Result<&'static str, &'static str>| -> HttpGet {
-            std::sync::Arc::new(move |url: &str| {
-                let answer = if url == MIRROR { mirror } else { hub };
-                answer.map(str::to_string).map_err(str::to_string)
-            })
-        };
-        // Our copy answers: GitHub is not asked, and Download fetches the package from the copy.
-        let r = latest_release(&fake(Ok(MIRRORED), Err("not asked"))).unwrap();
-        if package() != "DiffCode-linux-aarch64.tar.gz" {
-            assert!(r.unwrap().download.is_some());
-        }
-        // Our copy is out of reach: GitHub's release, whose Download opens the page.
-        let r = latest_release(&fake(Err("could not connect to the server"), Ok(github))).unwrap().unwrap();
-        assert_eq!((r.version.as_str(), r.download), ("0.18.0", None));
-        // Neither: what our copy said.
-        assert_eq!(latest_release(&fake(Err("could not connect to the server"), Err("the secure connection failed"))), Err("could not connect to the server".into()));
+    fn github_release_is_the_update_source() {
+        // The fork's latest release, carrying this system's package: Download fetches it from GitHub.
+        let name = package();
+        let github = format!(r#"{{"tag_name":"v0.18.0-ubuntu2004","assets":[{{"name":"{name}"}}]}}"#);
+        let fake: HttpGet = std::sync::Arc::new(move |url: &str| {
+            assert_eq!(url, LATEST);
+            Ok(github.clone())
+        });
+        let r = latest_release(&fake).unwrap().unwrap();
+        assert_eq!(r.version, "0.18.0-ubuntu2004");
+        assert_eq!(r.download.as_deref(), Some(format!("https://github.com/wuqingwei/DiffCode/releases/download/v0.18.0-ubuntu2004/{name}").as_str()));
+        // GitHub out of reach: its error is the one told.
+        let down: HttpGet = std::sync::Arc::new(|_| Err("the secure connection failed".to_string()));
+        assert_eq!(latest_release(&down), Err("the secure connection failed".into()));
     }
     #[test]
     fn reads_the_package_size_when_our_copy_has_it() {
